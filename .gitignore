@@ -1,0 +1,46 @@
+# ---------------- 密钥与认证存储（严禁提交） ----------------
+auth_secret.txt
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+data/runtime/
+
+# ---------------- 环境与密钥 ----------------
+.env
+.env.*
+!.env.example
+
+# ---------------- 运行态 / 大数据 / 模型（体积过大或随运行变化，不应入库） ----------------
+models/
+chroma_db/
+data/vector/
+data/raw/filtered_ext_all.jsonl
+data/raw/all.json
+data/raw/CAIL2018_ALL_DATA/
+data/processed/
+data/eval/
+*.bin
+
+# ---------------- Python ----------------
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# ---------------- 日志 ----------------
+logs/
+data/logs/
+
+# ---------------- IDE / 系统 ----------------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---------------- 临时 / 校验产物 ----------------
+_verify_*.py
+*.tmp
+_check.js
+
+# ---------------- WorkBuddy 会话数据 ----------------
+.workbuddy/
