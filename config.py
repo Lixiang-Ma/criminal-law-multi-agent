@@ -42,7 +42,13 @@ def resolve_path(p: str) -> str:
 # ---------------- DeepSeek（OpenAI 兼容接口） ----------------
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_MODEL = "deepseek-v4-flash"   # 非思考模式（等价旧别名 deepseek-chat，已停用）；需更强推理改 "deepseek-v4-pro"
+DEEPSEEK_MODEL = "deepseek-v4-flash"
+# 【重要】这是一个"思考型"模型：默认先产出 reasoning_content 再产出正文，
+# 且 reasoning_tokens 与正文【共用同一个 max_tokens 预算】。思考长度无上界、
+# 随问题复杂度波动，实测最坏一次吃满 8000 预算导致正文 0 字（finish_reason=length）。
+# 因此本项目【全局关闭思考】（LLM_THINKING=False），预算只按正文长度设置即可。
+# 若要重新开启，必须同时大幅上调下面各角色预算——否则必然复现截断。
+# 需更强推理改 "deepseek-v4-pro"（思考更长，开启时预算要更高）。
 DEEPSEEK_TIMEOUT = 600               # 请求超时（秒）；连接/TLS 握手慢时调大
 DEEPSEEK_TRUST_ENV = False           # 默认不走系统代理，直连；若必须靠代理访问改为 True
 
@@ -55,21 +61,69 @@ BGE_QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
 
 # ---------------- 数据 / 向量库 ----------------
 CHUNKS_PATH = resolve_path("data/processed/criminal_law_chunks.jsonl")
-CHROMA_DIR = resolve_path("data/vector/chroma_db")  # Chroma 持久化目录（无需起服务）
+CHROMA_DIR_DEFAULT = resolve_path("data/vector/chroma_db")
+
+
+def _is_ascii_path(p: str) -> bool:
+    return all(ord(ch) < 128 for ch in p)
+
+
+def _resolve_chroma_dir() -> str:
+    """定位 Chroma 持久化目录。库目录路径必须只含 ASCII 字符，且必须是真实磁盘路径。
+
+    实测一（chromadb 1.5.9，2026-12-13）：库目录路径含中文时，HNSW 数据文件
+    （data_level0.bin / header.bin / length.bin / link_lists.bin）写不出来，段目录里
+    只剩 index_metadata.pickle；下次启动加载即报 "Error loading hnsw index"，
+    向量召回整体失效。同一批数据放在纯英文目录下 2505 条全部可精确查回。
+    写入累计不足 1000 条（同步阈值）时不会触发落盘，所以小集合看不出这个问题。
+
+    实测二（同日）：%LOCALAPPDATA% 下的目录会被某些运行环境重定向到应用容器内部
+    （fsutil hardlink list 显示真实位置在 AppData\\Local\\Packages\\...\\LocalCache\\Local\\...），
+    在该环境里建好的库，外部命令行进程完全看不到，报 "Collection [...] does not exist"。
+    因此【不使用 %LOCALAPPDATA%】，一律用磁盘上的真实路径。
+
+    优先级：
+      1. 环境变量 CHROMA_DIR（相对路径按项目根解析）；
+      2. 项目内 data/vector/chroma_db —— 其路径为纯 ASCII 时使用；
+      3. 项目路径含非 ASCII 字符时，用项目所在盘的根目录下的 clp_data\\vector\\chroma_db
+         （D:\\clp_data\\...，纯 ASCII 且为真实路径）；系统盘根目录作为次选。
+    """
+    override = os.getenv("CHROMA_DIR", "").strip()
+    if override:
+        return resolve_path(override)
+    if _is_ascii_path(CHROMA_DIR_DEFAULT):
+        return CHROMA_DIR_DEFAULT
+    candidates = []
+    drive, _ = os.path.splitdrive(BASE_DIR)
+    if drive:
+        candidates.append(os.path.join(drive + os.sep, "clp_data", "vector", "chroma_db"))
+    sysdrive = os.getenv("SystemDrive", "C:").strip() or "C:"
+    candidates.append(os.path.join(sysdrive + os.sep, "clp_data", "vector", "chroma_db"))
+    for c in candidates:
+        if _is_ascii_path(c):
+            return os.path.normpath(c)
+    return CHROMA_DIR_DEFAULT  # 候选全是非 ASCII：只能原样返回，由调用方自行处理
+
+
+CHROMA_DIR = _resolve_chroma_dir()  # Chroma 持久化目录（无需起服务）
+CHROMA_DIR_IS_FALLBACK = os.path.normcase(CHROMA_DIR) != os.path.normcase(CHROMA_DIR_DEFAULT)
 COLLECTION = "criminal_law"           # 集合名
 
 
 # ---------------- 检索/生成参数 ----------------
 TOP_K = 5                            # 每次检索召回的法条数
 LLM_TEMPERATURE = 0.3
-LLM_MAX_TOKENS = 900
+# 未显式指定时的兜底上限（finalize / fallback / query 改写等）。
+# max_tokens 是上限而非实际消耗，取 1500 既不影响短回答成本，也足够中长回答。
+LLM_MAX_TOKENS = 1500
 STREAM = True                        # 答案是否流式输出（逐字返回）
 
 # ---------------- 控辩对抗式多智能体（创新旗舰） ----------------
 ADVERSARIAL_ENABLED = True           # 主链路是否启用控辩对抗（retrieval 查条文意图不走）
 ADVERSARIAL_MODEL = None             # 控辩/合成专用模型；None 则复用 DEEPSEEK_MODEL（同模型人格化）
 ADVERSARIAL_TEMPERATURE = 0.4        # 对抗推演略高温度以激发分歧视角
-ADVERSARIAL_MAX_TOKENS = 1200
+# 控辩双方各自陈述的结构化输出（思考已全局关闭，2000 足够正文）
+ADVERSARIAL_MAX_TOKENS = 2000
 ADVERSARIAL_MAX_ROUNDS = 3           # 控辩辩论最大轮次：控方开题后，辩方反驳↔控方反驳回循环，至收敛或达上限停止
 ADVERSARIAL_DIVERGENCE_THRESHOLD = 0.3  # 合成裁判给出的分歧度 ≤ 此值即判收敛，提前结束辩论（0=完全收敛，1=严重分歧）
 
@@ -148,11 +202,36 @@ LLM_TEMPERATURE_ANALYZE = 0.2
 LLM_TEMPERATURE_DRAFT = 0.4
 LLM_TEMPERATURE_VALIDATE = 0.0
 
+# ---------------- 思考模式（reasoning）开关 ----------------
+# 背景：思考 token 与正文共用预算，且思考长度无上界（见 DEEPSEEK_MODEL 处说明）。
+# 实测对照（真实 analyze prompt × 3 题，见 tests/diag_analyze_thinking_ab.py）：
+#   思考开 → 总 token 5058~10124，耗时 36~78s，其中 1 题因截断输出完全不可用；
+#   思考关 → 总 token 2286~3461，耗时 6~11s；
+#   两组在 JSON 合法率、8 字段齐全、引用真伪、四要件完整度上【全部持平】，均无伪造引用。
+# 结论：本场景关闭思考不损失质量，却换来 -65~76% token 与 -85% 延迟，并消除截断风险。
+#
+# 关闭方式（已实测有效）：extra_body={"thinking": {"type": "disabled"}}
+#   注意 {"enable_thinking": False} 实测无效，模型仍会思考。
+LLM_THINKING = False                 # 全局默认：关闭思考
+# 按节点 tag 覆盖。validation 是唯一例外，原因见下方实测说明。
+# ⚠ 开启思考的角色必须配套足够预算（思考与正文共用 max_tokens），否则必然截断。
+LLM_THINKING_BY_ROLE = {"validation": True}
+
 # 分角色输出长度上限
-LLM_MAX_TOKENS_ROUTER = 300
-LLM_MAX_TOKENS_ANALYZE = 3000
-LLM_MAX_TOKENS_DRAFT = 2500
-LLM_MAX_TOKENS_VALIDATE = 1200
+# ⚠ 这些值【只覆盖正文】，前提是思考已关闭（LLM_THINKING=False）。
+# 一旦重新开启思考，需按「正文 ×3 + 3000」重新设定，否则必然截断。
+# 实测正文峰值（思考关闭时）：analyze ≈ 1400 tokens、draft 更长、其余 < 1000。
+LLM_MAX_TOKENS_ROUTER = 300          # 只输出极短 JSON
+LLM_MAX_TOKENS_ANALYZE = 3000        # 研判正文最长（四要件比对 + 整改建议 + 量刑参考）
+LLM_MAX_TOKENS_DRAFT = 4000          # 文书正文动辄数千字
+# 校验官是唯一保留思考的角色，理由（实测 tests/diag_validate_ab.py）：
+#   同一份【正确】引用了"第二百零五条 / 第二百零五条之一 / 两个类案案号"的文书，
+#   思考关 → 判 fatal「条号与参考法条不符」，输出自相矛盾（承认 article_id 正确仍判不通过），score 30；
+#   思考开 → 正确判定通过，score 100、issues 0。
+# 校验是"条号 ↔ article_id ↔ 变体 ↔ 类案案号"的多项对应推理，且它是唯一有否决权的角色，
+# 误杀比漏判更糟（真实问题会被淹没在噪声里），故此处正确性优先于延迟。
+# 预算：实测思考占用 2368~4000+，取 6000 留余量（4000 实测曾截断失败）。
+LLM_MAX_TOKENS_VALIDATE = 6000       # 含思考：正文约 1000 + 思考 2368~4000+
 
 # ---------------- Graph 编排 ----------------
 GRAPH_NAME = "criminal-law-multi-agent"
@@ -201,7 +280,13 @@ HITL_REVISE_USE_PRIOR_REPORT = os.getenv("HITL_REVISE_USE_PRIOR_REPORT", "1") in
 HITL_PRIOR_REPORT_MAX_CHARS = int(os.getenv("HITL_PRIOR_REPORT_MAX_CHARS", "4000"))
 
 # ---------------- 检索质量闸门 ----------------
+# 与 item["score"] 同量纲：恒为 [0,1] 的【相关性分】（由 app/rag/pipeline 统一归一化，
+# rerank 生效时取交叉编码器概率，未生效时取 RRF 按理论最大值归一化后的值）。
 RETRIEVAL_MIN_SCORE = 0.30           # 首条命中低于该分数视为"低置信"
+# 未走 rerank（未启用 / 降级）时的置信折扣：RRF 本质是【排名信号】而非相关性概率，
+# 即便归一化到 [0,1]，其"第 1 名 = 1.0"也只是相对最优，不代表绝对相关。
+# 不打折会让"关掉 rerank 也能拿满分置信"，闸门形同虚设。
+RETRIEVAL_NO_RERANK_DISCOUNT = float(os.getenv("RETRIEVAL_NO_RERANK_DISCOUNT", "0.8"))
 RETRIEVAL_MIN_RESULTS = 1            # 少于该条数视为"检索无结果"
 RETRIEVAL_MAX_RETRY = 2              # 检索失败/低置信时的最大重试（含放宽策略）
 RETRIEVAL_WIDEN_TOP_K = 8            # 重试时放宽的召回条数
@@ -251,6 +336,16 @@ RRF_BM25_WEIGHT = 1.0    # BM25 稀疏召回通道在 RRF 融合中的权重
 # 0.0 表示【不做得分过滤】，仅按 rerank 排序截断到 TOP_K（最宽松）。
 # 经验起点：法律场景可设在 0.05~0.15，过滤噪声条文提升送入大模型的内容纯度。
 RERANK_MIN_SCORE = 0.05
+
+# ---------------- ③-b 重排序输出空间（量纲归一化，关键） ----------------
+# 交叉编码器 predict() 返回的是【logit】还是【已 sigmoid 的概率】，取决于模型
+# config.num_labels 与 sentence-transformers 的默认激活函数，属于模型侧实现细节。
+# 下游所有阈值（本值、RETRIEVAL_MIN_SCORE）都是按 [0,1] 概率语义设定的，
+# 若模型实际吐 logit（典型区间 [-10,10]），阈值语义会整体失真。
+#   auto       —— 出现越界值（<0 或 >1）即判为 logit，整体走 sigmoid（默认，推荐）
+#   logit      —— 无条件 sigmoid（确认模型输出 logit 时显式指定）
+#   probability—— 无条件裁剪到 [0,1]（确认模型已输出概率时显式指定）
+RERANK_SCORE_SPACE = os.getenv("RERANK_SCORE_SPACE", "auto")
 
 # ==========================================================================
 # 类案检索 / 知识扩面（JuDGE 判例数据集）

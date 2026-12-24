@@ -36,24 +36,30 @@ _case_bm25 = None
 _lock = threading.Lock()
 
 
-def get_case_records() -> List[Dict[str, Any]]:
-    """加载判例元数据（BM25 语料 + 展示卡片），建库后必存在。"""
+def _ensure_records_unlocked() -> List[Dict[str, Any]]:
+    """读取判例元数据文件并写入模块单例。调用方必须已持有 _lock（不要在此函数内再次取锁）。"""
     global _case_records
     if _case_records is None:
+        path = config.resolve_path(config.CASE_INDEX_PATH)
+        recs: List[Dict[str, Any]] = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            recs.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            continue
+        _case_records = recs
+    return _case_records
+
+
+def get_case_records() -> List[Dict[str, Any]]:
+    """加载判例元数据（BM25 语料 + 展示卡片），建库后必存在。"""
+    if _case_records is None:
         with _lock:
-            if _case_records is None:
-                path = config.resolve_path(config.CASE_INDEX_PATH)
-                recs: List[Dict[str, Any]] = []
-                if os.path.exists(path):
-                    with open(path, encoding="utf-8") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line:
-                                try:
-                                    recs.append(json.loads(line))
-                                except json.JSONDecodeError:
-                                    continue
-                _case_records = recs
+            return _ensure_records_unlocked()
     return _case_records
 
 
@@ -70,11 +76,19 @@ def get_case_collection():
 
 
 def _get_bm25():
+    """获取判例 BM25 索引单例。
+
+    【不可在持有 _lock 时调用 get_case_records()】threading.Lock 不可重入：记录尚未
+    加载时 get_case_records() 会再次申请同一把锁，线程自己锁死自己，调用永久挂起。
+    正常检索链路先经 get_case_records() 加载记录、此时直接返回，不会触发；但任何
+    在新进程里直接先调 _bm25_recall / _get_bm25 的路径都会卡死。因此这里在同一段
+    临界区内直接完成"读文件 + 建索引"。
+    """
     global _case_bm25
     if _case_bm25 is None:
         with _lock:
             if _case_bm25 is None:
-                recs = get_case_records()
+                recs = _ensure_records_unlocked()
                 corpus = [bm25.tokenize(r.get("fact", "")) for r in recs]
                 _case_bm25 = bm25.BM25Index(corpus, config.BM25_K1, config.BM25_B)
     return _case_bm25
@@ -208,11 +222,12 @@ def hybrid_search_cases(
 
     # ---------- 2) RRF 融合 + 3) 交叉编码器精排（公共管线，与法条检索共用） ----------
     # 判例侧重排用案情摘要 fact（判决书全文不进索引，见模块头注释）。
-    final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores, pipe_degraded, pipe_timings = (
-        pipeline.fuse_and_rerank(
-            query, vec_hits, bm_hits, top_k, use_hybrid, use_rerank,
-            get_doc_text=lambda aid: (_rec_by_id(aid) or {}).get("fact", ""),
-        )
+    (
+        final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores,
+        norm_scores, score_scale, pipe_degraded, pipe_timings,
+    ) = pipeline.fuse_and_rerank(
+        query, vec_hits, bm_hits, top_k, use_hybrid, use_rerank,
+        get_doc_text=lambda aid: (_rec_by_id(aid) or {}).get("fact", ""),
     )
     degraded.extend(pipe_degraded)
     timings.update(pipe_timings)
@@ -228,13 +243,16 @@ def hybrid_search_cases(
         item.update(
             {
                 "rank": rank,
-                "score": round(rerank_scores.get(aid, rrf_scores.get(aid, 0.0)), 6),
+                # 与法条检索同契约：score 恒为 [0,1] 相关性分（见 pipeline 量纲约定）
+                "score": round(norm_scores.get(aid, 0.0), 6),
+                "score_scale": score_scale,
                 "match_source": "hybrid" if in_v and in_b else ("vector" if in_v else "bm25"),
                 "scores": {
                     "vector": round(vec_scores[aid], 6) if in_v else None,
                     "bm25": round(bm_scores[aid], 6) if in_b else None,
                     "rrf": round(rrf_scores.get(aid, 0.0), 6),
                     "rerank": round(rerank_scores[aid], 6) if aid in rerank_scores else None,
+                    "relevance": round(norm_scores.get(aid, 0.0), 6),
                 },
             }
         )
@@ -243,14 +261,15 @@ def hybrid_search_cases(
     timings["total_ms"] = int((time.perf_counter() - t0) * 1000)
     return {
         "items": items,
-        "strategy": _strategy(use_hybrid, use_rerank, top_k),
+        "strategy": _strategy(use_hybrid, use_rerank, top_k, score_scale),
         "degraded": degraded,
         "timings_ms": timings,
     }
 
 
-def _strategy(use_hybrid, use_rerank, top_k) -> Dict[str, Any]:
+def _strategy(use_hybrid, use_rerank, top_k, score_scale="none") -> Dict[str, Any]:
     return {
+        "score_scale": score_scale,     # 本次 score 的量纲来源：rerank / rrf / none
         "use_hybrid": use_hybrid,
         "use_rerank": use_rerank and reranker.is_available(),
         "top_k": top_k,

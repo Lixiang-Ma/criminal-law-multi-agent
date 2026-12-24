@@ -61,6 +61,7 @@ _NODE_LABEL = {
     "router": "识别意图",
     "retrieve": "检索法条",
     "retrieval_gate": "评估检索质量",
+    "adversarial": "控辩对抗推演",
     "analyze": "法律研判分析",
     "draft": "起草法律文书",
     "validate": "合规校验",
@@ -69,6 +70,17 @@ _NODE_LABEL = {
     "fallback": "生成兜底回复",
     "finalize": "汇总输出",
 }
+
+# 进度文案里的内部标识 → 用户能读懂的说法
+_INTENT_LABEL = {"retrieval": "法条检索", "analysis": "法律研判", "drafting": "文书起草", "unknown": "未识别"}
+_TOOL_LABEL = {"law.search_articles": "语义检索", "law.get_article_by_number": "按条号直取",
+               "law.filter_search": "按条件筛选"}
+_RETRIEVAL_DECISION = {"retry": "依据不足，放宽后重试", "analyze": "依据充分，进入研判",
+                       "finalize": "依据充分，直接给出条文", "fallback": "无依据，转兜底说明"}
+_VALIDATION_DECISION = {"finalize": "放行", "analyze": "回到研判重生成", "draft": "回到文书重写",
+                        "fallback": "转兜底说明"}
+_RISK_LABEL = {"high": "高", "medium": "中", "low": "低"}
+_REVIEW_LABEL = {"approve": "认可出具", "revise": "要求修改", "reject": "退回"}
 
 
 def _run_config(state: GraphState) -> Dict[str, Any]:
@@ -147,7 +159,9 @@ def resume(session_id: str,
     cfg = _thread_config(session_id)
     with bind_trace(trace_id or session_id):
         out = get_graph().invoke(cmd, cfg)
-        out.setdefault("started_at", time.perf_counter())
+        # 复核可能等了几小时、甚至跨了进程：checkpoint 里的 started_at 是首跑时的起点，
+        # 拿它算墙钟会把"等人复核"的时间算成链路耗时。恢复后一律按各节点耗时累计。
+        out["started_at"] = None
         out.setdefault("session_id", session_id)
         return _post_run(out)
 
@@ -251,7 +265,8 @@ def resume_stream(
     cfg = _thread_config(session_id)
     yield from _drive_stream(
         _resume_command(decision), cfg,
-        trace_id=trace_id or session_id, started_at=time.perf_counter(),
+        # 恢复后的耗时按各节点累计（见 resume() 里的说明），不再从恢复那一刻起算墙钟
+        trace_id=trace_id or session_id, started_at=None,
         session_id=session_id, seed=_checkpoint_values(cfg),
         answer_chunk_size=answer_chunk_size, typewriter=typewriter,
         emit_citations=emit_citations,
@@ -277,20 +292,59 @@ def pending_interrupt(session_id: str) -> Optional[Dict[str, Any]]:
     查询某会话是否正卡在人工复核上（页面刷新后要能把待办捞回来）。
     无中断返回 None。
     """
+    snap = pending_snapshot(session_id)
+    return snap["interrupt"] if snap else None
+
+
+def pending_snapshot(session_id: str) -> Optional[Dict[str, Any]]:
+    """
+    取回卡在人工复核上的会话的【完整现场】，无中断返回 None。
+
+    只捞 interrupt 载荷是不够的：客户端重启后，复核人需要看到被复核的那份完整报告
+    才能签批，只给一段截断的 preview 等于让人盲批。这里把 checkpoint 里 finalize
+    已产出的 final_answer / citations / timeline 一并取回。
+    """
     cfg = _thread_config(session_id)
     try:
         snap = get_graph().get_state(cfg)
     except Exception as e:  # noqa: BLE001
         _logger.warning("查询 pending_interrupt 失败，无法恢复待审待办: %s", e, exc_info=True)
         return None
-    tasks = getattr(snap, "tasks", None) or ()
-    for task in tasks:
+    payload: Optional[Dict[str, Any]] = None
+    for task in (getattr(snap, "tasks", None) or ()):
         for itr in (getattr(task, "interrupts", None) or ()):
             payload = extract_interrupt({_INTERRUPT_KEY: (itr,)})
             if payload:
-                payload.setdefault("session_id", session_id)
-                return payload
-    return None
+                break
+        if payload:
+            break
+    if not payload:
+        return None
+    payload.setdefault("session_id", session_id)
+    values = dict(snap.values or {})
+    # checkpoint 里的 started_at 是首跑时的起点，而这份现场是事后（可能已过了几小时、
+    # 跨了进程）才取回的：拿它算墙钟会把"等人复核"的时间算成链路耗时。改为按节点累计。
+    values["started_at"] = None
+    adv = {
+        "prosecution": values.get("prosecution_view"),
+        "defense": values.get("defense_view"),
+        "summary": values.get("adversarial_summary"),
+        "rounds": values.get("adversarial_rounds"),
+        "divergence": values.get("adversarial_divergence"),
+        "transcript": values.get("adversarial_transcript"),
+    }
+    return {
+        "interrupt": payload,
+        "answer": values.get("final_answer") or "",
+        "citations": values.get("citations") or [],
+        "timeline": [{"node": t.get("node"), "latency_ms": t.get("latency_ms", 0)}
+                     for t in (values.get("timeline") or [])],
+        "meta": {"scenario": values.get("scenario"), "doc_type": values.get("doc_type"),
+                 "intent": values.get("intent")},
+        # 控辩推演一并取回：复核人重启客户端后仍能看到控辩双方的分歧点
+        "adversarial": adv if (adv["prosecution"] or adv["defense"] or adv["summary"]) else None,
+        "summary": summarize(values),
+    }
 
 
 def _drive_stream(
@@ -298,7 +352,7 @@ def _drive_stream(
     cfg: Dict[str, Any],
     *,
     trace_id: str,
-    started_at: float,
+    started_at: Optional[float],
     session_id: str,
     seed: Optional[Dict[str, Any]],
     answer_chunk_size: Optional[int],
@@ -350,6 +404,8 @@ def _drive_stream(
                         if adv_ev["prosecution"] or adv_ev["defense"] or adv_ev["summary"]:
                             yield adv_ev
 
+            # 恢复时 started_at 为 None：摘要里的耗时改按各节点累计。
+            # 这里必须显式覆盖 —— seed 里带着首跑留下的 started_at，不覆盖就会被当成有效起点。
             final["started_at"] = started_at
             final.setdefault("session_id", session_id)
             final.setdefault("trace_id", trace_id)
@@ -453,19 +509,29 @@ def _merge_patch(acc: Dict[str, Any], patch: Dict[str, Any]) -> None:
 
 
 def _progress_message(node_name: str, patch: Dict[str, Any]) -> str:
-    """把节点的状态补丁翻译成一句人话，这是进度流的价值所在。"""
+    """把节点的状态补丁翻译成一句人话，这是进度流的价值所在。
+
+    这里只产出面向用户的措辞，节点 id / 工具名 / 路由枚举等内部标识一律换成中文说法——
+    执行轨迹是给律师看的，不是给排障看的（内部值仍在 summary.path 与 State 里原样保留）。
+    """
     if node_name == "router":
-        return f"意图：{patch.get('intent', '?')}（{patch.get('route_reason', '')[:40]}）"
+        return f"意图：{_INTENT_LABEL.get(patch.get('intent'), '未识别')}（{patch.get('route_reason', '')[:40]}）"
     if node_name == "retrieve":
         n = len([a for a in (patch.get("retrieved_articles") or []) if a.get("doc_type") != "判例"])
-        strat = (patch.get("retrieval_strategy") or {}).get("tool", "")
+        strat = _TOOL_LABEL.get((patch.get("retrieval_strategy") or {}).get("tool"), "法条检索")
         return f"已召回 {n} 条法条（{strat}）"
     if node_name == "retrieval_gate":
-        return f"检索质量判定：{patch.get('route_decision', '')}"
+        return f"检索质量判定：{_RETRIEVAL_DECISION.get(patch.get('route_decision'), '继续')}"
+    if node_name == "adversarial":
+        rounds = patch.get("adversarial_rounds")
+        div = patch.get("adversarial_divergence")
+        if rounds:
+            return f"控辩推演 {rounds} 回合" + (f"，分歧度 {div:.0%}" if isinstance(div, (int, float)) else "")
+        return "控辩推演未产出，已跳过"
     if node_name == "analyze":
         ana = patch.get("analysis") or {}
         n = len(ana.get("candidate_charges") or [])
-        return f"研判完成：{n} 个候选罪名，风险等级 {patch.get('risk_level', '?')}"
+        return f"研判完成：{n} 个候选罪名，风险等级 {_RISK_LABEL.get(patch.get('risk_level'), '未定')}"
     if node_name == "draft":
         doc = patch.get("document") or {}
         return f"文书已生成：{doc.get('title', '')}"
@@ -474,7 +540,14 @@ def _progress_message(node_name: str, patch: Dict[str, Any]) -> str:
         return (f"校验{'通过' if patch.get('validation_passed') else '未通过'}"
                 f"（{rep.get('score', '?')}/100，{len(rep.get('issues') or [])} 处问题）")
     if node_name == "validation_gate":
-        return f"校验后路由：{patch.get('route_decision', '')}"
+        return f"校验后路由：{_VALIDATION_DECISION.get(patch.get('route_decision'), '放行')}"
+    if node_name == "human_review":
+        # 真正中断时本节点不产出进度事件（链路停住了）；走到这里只有两种情况：
+        # 恢复后记录了复核结论，或压根没触发复核条件（直通）。
+        act = patch.get("human_review_action")
+        if not act:
+            return "未触发复核条件，直接放行"
+        return "复核结论已记录：" + _REVIEW_LABEL.get(act, act)
     if node_name == "fallback":
         return "已生成降级回复"
     if node_name == "finalize":

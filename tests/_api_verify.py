@@ -28,15 +28,22 @@ def post(path, body, token=None):
         return e.code, json.loads(e.read().decode("utf-8"))
 
 def get(path, token=None):
+    """返回 (状态码, 响应体)。/mermaid 是纯文本（text/plain），不是 JSON，其余接口是 JSON。"""
     hdr = {}
     if token:
         hdr["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"{BASE}{path}", headers=hdr, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status, json.loads(r.read().decode("utf-8"))
+            return r.status, decode(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode("utf-8"))
+        return e.code, decode(e.read().decode("utf-8"))
+
+def decode(raw):
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
 
 print("等待服务就绪...")
 if not wait_ready():
@@ -47,8 +54,10 @@ print("OK: 服务已就绪")
 # 1. health
 print("\n[1] GET /health (公开端点)")
 st, h = get("/health")
-print(f"  status={st} code={h.get('code')} status_field={h.get('data',{}).get('status')}")
-print(f"  {'PASS' if st==200 and h.get('code')==0 else 'FAIL'}")
+# /health 返回的是裸对象（不带 code/data 信封），见 app/api/service.py 的 health()
+status_field = h.get("status") if isinstance(h, dict) else None
+print(f"  status={st} status_field={status_field}")
+print(f"  {'PASS' if st==200 and status_field in ('ok', 'degraded') else 'FAIL'}")
 
 # 2. 未认证访问 /query 应 401
 print("\n[2] POST /query 未携带 token (应 401)")
@@ -72,9 +81,9 @@ if token:
     print(f"  {'PASS' if st==200 and me.get('data',{}).get('username')=='admin' else 'FAIL'}")
 
     # 5. /mermaid
-    print("\n[5] GET /mermaid (Graph 拓扑)")
-    st, m = get("/mermaid", token=token)
-    mer = (m.get("data") or {}).get("mermaid", "")
+    print("\n[5] GET /mermaid (Graph 拓扑，纯文本)")
+    st, mer = get("/mermaid", token=token)
+    mer = mer if isinstance(mer, str) else ""
     print(f"  status={st} mermaid长度={len(mer)}")
     print(f"  {'PASS' if st==200 and 'flowchart' in mer else 'FAIL'}")
 

@@ -24,14 +24,26 @@
   · 统一 JSON 信封（code/message/data/trace_id）
   · 请求级令牌桶限流（config.API_RATE_LIMIT_*）
   · 请求级超时（config.API_REQUEST_TIMEOUT，非流式 504）
-  · CORS 宽松头 + OPTIONS 预检，便于前端直连
   · 认证：AUTH_ENABLED=1 时，除 /health 与 /auth/login 外所有接口需 Bearer JWT；
           =0 时退回匿名调试模式（与改造前行为一致）。
+
+【本服务不再提供网页】
+  界面是桌面客户端（main.py --app → app/client/launcher.py → desktop/bin/ClpShell.exe），
+  界面资源由客户端外壳从本地目录加载，**不经过本服务**。本服务只提供 JSON / SSE /
+  文件下载，根路径与 /vendor/* 一律 404 —— 不存在"用浏览器打开就能用"的入口。
+  保留本服务是因为它是客户端的本地后端，同时也是脚本 / 第三方系统集成用的编程接口。
+
+【桌面客户端模式（allowed_origins 非空）】
+  服务只监听 127.0.0.1，并且只接受"本机界面"发起的浏览器式请求：
+    · Origin 头必须是外壳的虚拟主机来源（http://clp.localhost）；
+    · Host 头必须是 127.0.0.1 / localhost（防 DNS 重绑定）。
+  没有 Origin 头的请求（脚本、探针、第三方集成）不受影响。
+  这层校验的意义：本机端口对同一台机器上的所有浏览器页面都是可达的，
+  若不校验，用户在别处打开的任意网页都能向本机 API 发请求。
 """
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 import uuid
@@ -40,14 +52,9 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs
 
 import config
-
-# 前端页面目录：项目根/frontend（server.py 位于 app/api/，向上两级到项目根）
-_FRONTEND_DIR = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "frontend")
-)
 from app.api import schemas
 from app.api import case_store, export_docx, doc_import
-from app.api.service import (ServiceError, health, mermaid, pending_review,
+from app.api.service import (ServiceError, health, mermaid, pending_state,
                              resume_query, resume_stream_query, run_query,
                              stream_query)
 from app.observability.logging import get_logger
@@ -88,12 +95,51 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # 静默默认访问日志（审计由 observability 负责）
         return
 
+    def _origin_allowed(self) -> bool:
+        """
+        桌面客户端模式下的来源校验。
+
+        本机端口对同一台机器上的所有网页都是可达的。客户端把 API 绑在 127.0.0.1
+        之后，如果不校验来源，用户在别处打开的任意网页都能向本机 API 发请求
+        （浏览器只是不让它读响应，"发出去"这件事本身拦不住）。所以这里直接拒掉：
+          · Origin 不是外壳来源的请求（跨站 / file:// / 沙箱页）；
+          · Host 不是 127.0.0.1 / localhost 的请求（DNS 重绑定）。
+        没有 Origin 头的请求（脚本、探针、第三方集成）不在此列。
+        """
+        allowed = getattr(self.server, "allowed_origins", None)
+        if not allowed:
+            return True
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in allowed:
+            return False
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host.startswith("127.0.0.1") or host.startswith("localhost") or host.startswith("[::1]")
+
+    def _guard(self) -> bool:
+        """来源校验的统一入口：False 表示已写过 403 响应，调用方应立即 return。"""
+        if self._origin_allowed():
+            return True
+        self._json(403, schemas.fail(403, "拒绝跨来源访问：本接口仅供本机客户端界面调用"))
+        return False
+
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        allowed = getattr(self.server, "allowed_origins", None)
+        origin = self.headers.get("Origin")
+        if allowed:
+            if origin in allowed:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        # DELETE 必须列进白名单：客户端界面（http://clp.localhost）与本服务（http://127.0.0.1）
+        # 是两个来源，删除类请求先发预检；漏掉 DELETE 时浏览器会直接拦掉整个请求，
+        # 服务端收不到、界面也只看到"点了没反应"。
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
     def do_OPTIONS(self):
+        if not self._guard():
+            return
         self.send_response(204)
         self._cors()
         self.send_header("Content-Length", "0")
@@ -146,10 +192,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ GET
     def do_GET(self):
-        path = self.path.split("?")[0]
-        if path in ("/", "/index.html"):
-            self._serve_html()
+        if not self._guard():
             return
+        path = self.path.split("?")[0]
         if path == f"{config.API_MOUNT_PATH}/health":
             self._json(200, health())
             return
@@ -198,64 +243,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._cases_detail(principal, cid)
             return
 
-        # ---------- 前端本地依赖（vendor） ----------
-        if path.startswith("/vendor/"):
-            self._serve_vendor()
-            return
-
+        # 界面不走本服务：根路径 / /index.html / /vendor/* 一律 404
         self._json(404, schemas.fail(404, "not found"))
-
-    def _serve_html(self):
-        """同源托管前端调试台，便于浏览器直接打开使用。"""
-        html_path = os.path.join(_FRONTEND_DIR, "index.html")
-        try:
-            with open(html_path, "rb") as f:
-                body = f.read()
-        except FileNotFoundError:
-            self._json(404, schemas.fail(404, "前端页面未找到（请确认 frontend/index.html 存在）"))
-            return
-        self.send_response(200)
-        self._cors()
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _serve_vendor(self):
-        """托管前端本地依赖（frontend/vendor/），避免强依赖外部 CDN。"""
-        rel = self.path.split("?")[0][len("/vendor/"):]
-        if not rel or ".." in rel or rel.startswith("/") or "\\" in rel:
-            self._json(400, schemas.fail(400, "非法资源路径"))
-            return
-        fpath = os.path.normpath(os.path.join(_FRONTEND_DIR, "vendor", rel))
-        vendor_root = os.path.normpath(os.path.join(_FRONTEND_DIR, "vendor"))
-        if fpath != vendor_root and not fpath.startswith(vendor_root + os.sep):
-            self._json(400, schemas.fail(400, "非法资源路径"))
-            return
-        try:
-            with open(fpath, "rb") as f:
-                body = f.read()
-        except FileNotFoundError:
-            self._json(404, schemas.fail(404, "资源不存在"))
-            return
-        if rel.endswith(".css"):
-            ctype = "text/css; charset=utf-8"
-        elif rel.endswith(".map"):
-            ctype = "application/json; charset=utf-8"
-        elif rel.endswith(".svg"):
-            ctype = "image/svg+xml"
-        else:
-            ctype = "application/javascript; charset=utf-8"
-        self.send_response(200)
-        self._cors()
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "public, max-age=3600")
-        self.end_headers()
-        self.wfile.write(body)
 
     # ------------------------------------------------------------------ POST
     def do_POST(self):
+        if not self._guard():
+            return
         path = self.path.split("?")[0]
 
         # 公开端点（无需认证）
@@ -362,6 +356,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ----------------------------------------------------------- 删除端点（案件）
     def do_DELETE(self):
+        if not self._guard():
+            return
         path = self.path.split("?")[0]
         # 用户管理：删除用户（需 ADMIN，不能删自己）
         users_base = f"{config.API_MOUNT_PATH}/auth/users/"
@@ -559,22 +555,22 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(200, schemas.ok(data, (data.get("summary") or {}).get("trace_id", "")))
 
     def _query_pending(self, principal: "auth_mod.Principal"):
-        """GET {MOUNT}/query/pending?session_id=xxx —— 刷新页面后把待复核任务捞回来。"""
+        """GET {MOUNT}/query/pending?session_id=xxx —— 客户端重启后把待复核任务连同完整报告捞回来。"""
         sid = (self._query_param("session_id") or "").strip()
         if not sid:
             self._json(400, schemas.fail(400, "session_id 不能为空"))
             return
         try:
-            itr = pending_review(sid, principal=principal)
+            snap = pending_state(sid, principal=principal)
         except Exception as e:  # noqa: BLE001
             self._json(500, schemas.fail(500, f"内部错误：{e}"))
             return
-        self._json(200, schemas.ok({
-            "session_id": sid,
-            "pending": itr is not None,
-            "interrupt": itr,
-            "can_review": rbac.check_any(principal.role, rbac.review_permissions()),
-        }))
+        data = {"session_id": sid, "pending": snap is not None, "interrupt": None,
+                "answer": "", "citations": [], "timeline": [], "meta": {}, "summary": {},
+                "can_review": rbac.check_any(principal.role, rbac.review_permissions())}
+        if snap:
+            data.update(snap)
+        self._json(200, schemas.ok(data))
 
     # ----------------------------------------------------- 类案检索端点
     @staticmethod
@@ -844,10 +840,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def serve(host: str = None, port: int = None, blocking: bool = True):
+def serve(host: str = None, port: int = None, blocking: bool = True,
+          allowed_origins=None):
     """
     启动标准化 REST 服务。
     host/port 缺省取 config.API_HOST / API_PORT。blocking=False 时返回 server 对象（供测试）。
+
+    allowed_origins：桌面客户端传入的"允许的浏览器来源"（如 ("http://clp.localhost",)）。
+      传入后启用来源校验（见 _origin_allowed），CORS 头也只回显这些来源；
+      缺省（None）保持原有的宽松 CORS，脚本与第三方集成不受影响。
     """
     host = host or config.API_HOST
     port = port or config.API_PORT
@@ -877,10 +878,15 @@ def serve(host: str = None, port: int = None, blocking: bool = True):
 
     httpd = ThreadingHTTPServer((host, port), _Handler)
     httpd.bucket = _TokenBucket(config.API_RATE_LIMIT_QPS, config.API_RATE_LIMIT_BURST)
+    httpd.allowed_origins = tuple(allowed_origins) if allowed_origins else None
     httpd.daemon_threads = True
     _logger.info("API server listening on http://%s:%s%s (env=%s, mock=%s, auth=%s)",
                  host, port, config.API_MOUNT_PATH, config.APP_ENV, config.LLM_MOCK,
                  "on" if config.AUTH_ENABLED else "off")
+    # 向量库可能不在项目目录内（项目路径含非 ASCII 字符时改用本机纯英文目录），
+    # 启动时记录实际位置，否则以后排查会找不到库。
+    _logger.info("向量库目录: %s%s", config.resolve_path(config.CHROMA_DIR),
+                 "（项目路径含非 ASCII 字符，已改用纯英文目录）" if config.CHROMA_DIR_IS_FALLBACK else "")
     if blocking:
         try:
             httpd.serve_forever()

@@ -30,13 +30,14 @@ import re
 from typing import Any, Dict, List, Tuple
 
 import config
-from app.graph import prompts, tools
+from app.graph import citations, prompts, tools
 from app.graph.agents.base import call_llm_json, node, usage_patch
 from app.graph.state import GraphState
-from app.mcp_server.numeral import cn_to_int
 
-# 正文中出现的条号引用
-RE_CITE = re.compile(r"第\s*([0-9]{1,3}|[一二三四五六七八九十百零]{1,10})\s*条")
+# 条号正则与合法条号基线一律取自 app.graph.citations
+# —— 与 analyze 节点的出口清洗共用【同一口径】，
+#    避免"analyze 判已剔除、validate 判编造"的口径漂移（本模块不再自带正则）。
+
 # 绝对化表述黑名单
 RE_ABSOLUTE = re.compile(r"(肯定构成|必然构成|必将|一定会被判|毫无疑问|百分之百|绝对构成|必定判处)")
 # 无法溯源的经验性表述
@@ -77,10 +78,19 @@ def _flatten_analysis(ana: Dict[str, Any]) -> str:
 
 
 def _target_text(state: GraphState) -> Tuple[str, str]:
-    """取待校验对象的纯文本形态。文书优先，其次研判结论。"""
+    """
+    取待校验对象的纯文本形态。文书优先，其次研判结论。
+
+    【防御】content 可能是非字符串（脏 checkpoint / mock 数据），
+    直接交给 re.findall 会抛 TypeError 并被节点装饰器静默吞掉，
+    表现为"校验莫名其妙没跑"。这里统一收敛成字符串。
+    """
     doc = state.get("document")
-    if doc:
-        return doc.get("content") or _flatten_document(doc), "法律文书"
+    if isinstance(doc, dict):
+        content = doc.get("content")
+        if isinstance(content, str) and content:
+            return content, "法律文书"
+        return _flatten_document(doc), "法律文书"
     ana = state.get("analysis")
     return (_flatten_analysis(ana) if ana else ""), "研判结论"
 
@@ -107,39 +117,82 @@ def _program_check(state: GraphState) -> List[Dict[str, Any]]:
                  "suggestion": "重新执行研判节点"}]
 
     # ---- C1 引用真实性 ----
-    known_nos = {a.get("article_no") for a in articles if a.get("article_no")}
-    cited: set = set()
-    for m in RE_CITE.finditer(text):
-        raw = m.group(1)
-        no = int(raw) if raw.isdigit() else cn_to_int(raw)
-        if no:
-            cited.add(no)
-    fake_nos = sorted(cited - known_nos)
+    known_nos = citations.known_article_numbers(articles)
+    fake_nos = sorted(citations.extract_cited_numbers(text) - known_nos)
     if fake_nos:
+        # 文案用 format_article_nos 渲染：直接把 list 塞进 f-string 会显示成「第[201]条」
+        nos_text = citations.format_article_nos(fake_nos)
         issues.append({
             "level": "fatal", "check": "C1", "location": f"{kind}正文",
-            "problem": f"引用了本轮召回集中不存在的法条：第{fake_nos}条",
-            "evidence": f"本轮召回条号为 {sorted(n for n in known_nos)}",
-            "suggestion": f"删除对第{fake_nos}条的全部引用及其支撑的结论",
+            "problem": f"引用了本轮召回集中不存在的法条：{nos_text}",
+            "evidence": f"本轮召回条号为 {citations.format_article_nos(known_nos)}",
+            "suggestion": f"删除对{nos_text}的全部引用及其支撑的结论",
         })
 
     # ---- C2 引文一致性 ----
-    # 只校验较长引述（≥12 字），短引号内容多为强调而非引文，全查会误报泛滥
-    # 语料同时纳入判例的 fact / 裁判主文，避免合法引用判例被判为"与法条原文不一致"
-    corpus = "".join(
-        a.get("text") or a.get("fact") or a.get("judgment_snippet") or ""
-        for a in articles
-    )
-    for quote in re.findall(r"[“\"]([^”\"]{12,120})[”\"]", text):
-        clean = re.sub(r"\s", "", quote)
-        if clean and clean not in re.sub(r"\s", "", corpus):
-            issues.append({
-                "level": "fatal", "check": "C2", "location": f"引述「{quote[:24]}…」",
-                "problem": "直接引述的条文内容与召回原文不一致",
-                "evidence": "该字串未在任何召回依据（法条/判例）正文中出现",
-                "suggestion": "改为逐字照录法条原文，或删除该引述",
+    # 【为什么不能只看"整串是否逐字命中"】
+    # 引号在中文法律文书里大量用于强调术语、标注分歧点、括注行为描述，
+    # 并不都是引述条文原文。按"整串不命中即 fatal"审判，会把模型自述一律判成
+    # "引述与原文不一致"，几乎所有正常文书都被判 50 分不通过（线上已复现）。
+    # 因此改为：先用 n-gram 重合度判断这段究竟【是不是在引述】，再分级。
+    # 语料含法条 + 判例（corpus_text 拼接而非 or 短路，否则裁判主文永远比对不上）。
+    corpus = citations.corpus_text(articles)
+    if not citations.flat_text(corpus):
+        issues.append({
+            "level": "minor", "check": "C2", "location": "引述",
+            "problem": "本轮无召回语料，引文一致性无法核验",
+            "evidence": "retrieved_articles 为空或不含正文",
+            "suggestion": "确认检索节点是否正常返回法条/判例原文",
+        })
+    else:
+        quote_issues: List[Dict[str, Any]] = []
+        for quote in re.findall(r"[“\"]([^”\"]{12,120})[”\"]", text):
+            kind, ratio = citations.classify_quote(quote, corpus)
+            # exact（逐字照录）与 free（模型自述 / 术语强调）都不构成问题
+            if kind in ("free", "exact"):
+                continue
+            if kind == "altered":
+                level, problem, sugg = (
+                    "fatal",
+                    "引述与召回原文高度相似但存在改动",
+                    "逐字照录原文；尤其核对刑期、罚金数额、构成要件等关键表述",
+                )
+            elif kind == "ellipsis":
+                level, problem, sugg = (
+                    "major",
+                    "省略式引用（含……），无法确认省略部分是否准确",
+                    "补全原文，或确认省略部分未改变条文含义",
+                )
+            elif kind == "fabricated":
+                level, problem, sugg = (
+                    "major",
+                    "引述自称条文内容，但召回语料中无对应原文（疑似编造或改写）",
+                    "删除该引述，或改为引用本轮召回依据中确有记载的原文",
+                )
+            elif kind == "partial" and citations.has_legal_style(quote):
+                # 部分像原文、又自称在写法定刑/数额档 —— 改条文内容是最危险的一类失真
+                level, problem, sugg = (
+                    "fatal",
+                    "引述疑似改动了法条的刑期 / 数额等关键内容",
+                    "逐字照录原文，禁止改动法定刑幅度与数额标准",
+                )
+            else:                       # partial 且不含条文措辞
+                level, problem, sugg = (
+                    "major",
+                    "引述与召回原文部分重合，疑似改写",
+                    "核对是否为省略式引用；若属改动原文，请逐字照录",
+                )
+            quote_issues.append({
+                "level": level, "check": "C2",
+                "location": f"引述「{quote[:24]}…」",
+                "problem": problem,
+                "evidence": f"与召回语料的 {citations.QUOTE_NGRAM} 字片段重合度为 {ratio:.0%}",
+                "suggestion": sugg,
             })
-            break                       # 报一处即可，避免刷屏
+        if quote_issues:
+            # 只报最严重的一处，避免刷屏；但要保证报的是最严重的，不是碰巧第一个
+            quote_issues.sort(key=lambda x: _PENALTY.get(x["level"], 0), reverse=True)
+            issues.append(quote_issues[0])
 
     # ---- C5 绝对化表述 ----
     for m in RE_ABSOLUTE.finditer(text):

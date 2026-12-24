@@ -3,7 +3,7 @@
 MCP 工具 1 · law.search_articles —— 法条混合检索
 
 管线：向量召回 + BM25 召回 → RRF 融合 → 交叉编码器重排 → TOP_K
-全部参数取自 config.py，底层直接复用既有 data/vector/chroma_db 集合，不重建任何数据。
+全部参数取自 config.py，底层直接复用既有 config.CHROMA_DIR 下的法条集合，不重建任何数据。
 """
 from __future__ import annotations
 

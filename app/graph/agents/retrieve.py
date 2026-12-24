@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 import config
 from app.graph import llm, prompts, tools, rewrite
 from app.graph.agents.base import call_llm_json, merge_usage, node, usage_patch
-from app.graph.agents.router import RE_ARTICLE_NO
+from app.graph.agents.router import RE_ARTICLE_NO, article_no_raw
 from app.graph.state import GraphState
 from app.mcp_server.numeral import cn_to_int
 from app.observability.logging import get_logger
@@ -40,10 +40,14 @@ def _plan_by_rule(state: GraphState) -> Dict[str, Any]:
     if state.get("query_type_hint") == "precise_article":
         m = RE_ARTICLE_NO.search(q)
         if m:
-            raw = m.group(1)
-            no = int(raw) if raw.isdigit() else cn_to_int(raw)
+            # 条号原文取两个分支中非空的捕获组（见 router.RE_ARTICLE_NO 注释）
+            raw = article_no_raw(q)
+            no = int(raw) if (raw and raw.isdigit()) else cn_to_int(raw or "")
             if no:
-                vm = RE_VARIANT.search(q)
+                # 变体（"之一"）只在【条号匹配片段内】查找：
+                # 旧写法对整条 query 做 search，长句里任何一处出现"条之X"都会被
+                # 当成这条法条的变体，导致条号正确而变体张冠李戴。
+                vm = RE_VARIANT.search(m.group(0))
                 return {
                     "tool": "law.get_article_by_number",
                     "params": {"article_no": no, "variant": vm.group(1) if vm else "",

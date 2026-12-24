@@ -25,11 +25,17 @@ FuseResult = Tuple[
     List[str],            # final_ids：精排后的有序 id 列表
     Dict[str, float],     # vec_scores：{id: 向量相似度}
     Dict[str, float],     # bm_scores：{id: BM25 分数}
-    Dict[str, float],     # rrf_scores：{id: RRF 融合分}
-    Dict[str, float],     # rerank_scores：{id: rerank 分}（未启用/失败时为空 dict）
+    Dict[str, float],     # rrf_scores：{id: RRF 融合分}（原始值，仅供审计）
+    Dict[str, float],     # rerank_scores：{id: rerank 原始分}（未启用/失败时为空 dict，仅供审计）
+    Dict[str, float],     # norm_scores：{id: 统一到 [0,1] 的相关性分}——下游阈值判定一律用这个
+    str,                  # score_scale：norm_scores 的量纲来源，"rerank" 或 "rrf"
     List[str],            # degraded：降级标记列表
     Dict[str, int],       # timings：各阶段耗时（ms），含 rerank_ms
 ]
+
+# norm_scores 的量纲来源标记
+SCALE_RERANK = "rerank"
+SCALE_RRF = "rrf"
 
 
 def fuse_and_rerank(
@@ -53,7 +59,15 @@ def fuse_and_rerank(
       use_rerank      是否启用交叉编码器精排
       get_doc_text    由 id 取文档文本的可调用对象，返回 None 表示该 id 无文本可重排
 
-    返回 (final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores, degraded, timings)。
+    返回 (final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores,
+          norm_scores, score_scale, degraded, timings)。
+
+    【量纲约定】前四个 scores 字典都是【原始值】，只用于审计与问题排查；
+    下游凡是跟阈值比较（RERANK_MIN_SCORE / RETRIEVAL_MIN_SCORE ...）的地方，
+    一律使用 norm_scores（统一到 [0,1] 的相关性分）。
+      · rerank 生效  → norm_scores 来自交叉编码器，经 sigmoid/logit 判定归一化
+      · rerank 未生效 → norm_scores 来自 RRF，按理论最大值 Σw/(RRF_K+1) 归一化
+    两者都落在 [0,1] 且语义一致，因此"关掉 rerank 就必然低置信"的量纲事故不再发生。
 
     降级链：
       · 双通道其一为空 → 单通道序 + 标记 hybrid_degraded_to_single_channel
@@ -67,15 +81,18 @@ def fuse_and_rerank(
 
     # ---------- 1) RRF 融合 ----------
     # RRF 只用排名、不用原始分数，免疫向量 cosine 与 BM25 分数量纲不同的问题。
+    # rrf_weights 记录本次实际用到的通道权重——它是 RRF 归一化分母的来源，必须与之同步。
     if use_hybrid and vec_hits and bm_hits:
+        rrf_weights: List[float] = [config.RRF_VEC_WEIGHT, config.RRF_BM25_WEIGHT]
         fused = fusion.rrf_fuse(
             [[i for i, _ in vec_hits], [i for i, _ in bm_hits]],
-            weights=[config.RRF_VEC_WEIGHT, config.RRF_BM25_WEIGHT],
+            weights=rrf_weights,
         )
     else:
         single = vec_hits or bm_hits
         if use_hybrid:
             degraded.append("hybrid_degraded_to_single_channel")
+        rrf_weights = [1.0]
         fused = [(i, 1.0 / (config.RRF_K + r + 1)) for r, (i, _) in enumerate(single)]
     rrf_scores = dict(fused)
 
@@ -98,10 +115,20 @@ def fuse_and_rerank(
             final_ids = cand_ids[:top_k]
         else:
             # 截断阈值：rerank 后低于 RERANK_MIN_SCORE 的候选直接淘汰
+            # （阈值比较在归一化空间进行，详见 reranker.apply_rerank_filter 注释）
             ranked = reranker.apply_rerank_filter(ranked, config.RERANK_MIN_SCORE)
-            rerank_scores = dict(ranked)
+            rerank_scores = dict(ranked)          # 原始分落审计
             final_ids = [i for i, _ in ranked]
     else:
         final_ids = cand_ids[:top_k]
 
-    return final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores, degraded, timings
+    # ---------- 3) 量纲归一化：统一到 [0,1] 相关性分 ----------
+    if rerank_scores:
+        norm_scores = reranker.to_unit_interval(rerank_scores)
+        score_scale = SCALE_RERANK
+    else:
+        norm_scores = fusion.normalize_rrf(rrf_scores, rrf_weights)
+        score_scale = SCALE_RRF
+
+    return (final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores,
+            norm_scores, score_scale, degraded, timings)

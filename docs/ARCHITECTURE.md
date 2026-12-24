@@ -1,7 +1,7 @@
 # 系统架构与目录布局
 
 > 刑事法律智能合规研判与咨询多 Agent 平台 · 权威架构参考
-> 适用范围：`app/`（Python 包）+ `frontend/`（单文件 Web 调试台）+ `main.py` + `config.py` + `scripts/` + `data/` + `models/` + `tests/`
+> 适用范围：`app/`（Python 包）+ `desktop/`（原生外壳）+ `frontend/`（客户端界面资源）+ `main.py` + `config.py` + `scripts/` + `data/` + `models/` + `tests/`
 
 ---
 
@@ -31,9 +31,14 @@ langgraph/
 │   ├── eval/         run_eval · retrieval_eval · charge_eval · dataset · metrics   (JuDGE 量化评测台)
 │   ├── observability/ trace(审计日志) · logging
 │   ├── security/     jwt · auth · rbac · sanitize(PII) · output_guard
+│   ├── client/       launcher.py（桌面客户端启动器：起本机服务 → 开原生窗口 → 关窗即停服务）
 │   └── storage.py    SQLite 连接工厂（WAL + busy_timeout 统一并发）
-├── frontend/         index.html  (单文件 Web 调试台，同源托管)
-├── tests/            smoke_*/verify_* 冒烟与校验脚本
+├── desktop/          ClpShell.cs（WinForms + WebView2 原生外壳：虚拟主机映射、宿主桥、窗口记忆）
+│                     build.py（用系统 csc.exe 现场编译；源码更新后自动重编）
+├── frontend/         index.html · core.js(内核/宿主桥/通用控件) · app.js(外壳与会话) · consult.js(研判纸张/复核单)
+│                     pages.js(类案检索/案件库/用户管理/系统信息) · markdown.js · app.css · vendor/(React / htm)
+├── start_client.bat  双击启动桌面客户端
+├── tests/            smoke_*/verify_* 冒烟与校验脚本；client_driver.js + verify_client_e2e.py 客户端端到端验收
 ├── scripts/          离线构建（非运行时）：chunk_criminal_law · build_chroma · build_case_index
 ├── models/           bge-base-zh-v1.5 / bge-reranker-v2-m3
 ├── data/
@@ -44,19 +49,23 @@ langgraph/
 │   ├── logs/          mcp_tools.log · requests.jsonl
 │   └── eval/          eval_report.json/md · run.log · rerank/
 ├── config.py         单一配置中心（含路径基准 resolve_path）
-└── main.py           命令行 / 服务入口
+└── main.py           命令行 / 服务 / 桌面客户端入口
 ```
 
 **路径约定**：所有数据引用均为相对路径，经 `config.resolve_path(p)` 锚定到项目根
 `BASE_DIR = os.path.dirname(os.path.abspath(__file__))`。源码中**不存在硬编码绝对路径**；
 运行态解析出的绝对路径由 `__file__` 推导，与启动目录无关。
 
+**向量库目录例外**：`CHROMA_DIR` 是唯一不锚定到项目根的路径。实测 chromadb 1.5.9 在含中文的目录下写不出
+HNSW 数据文件，下次启动即报 `Error loading hnsw index`，向量召回整体失效；因此项目路径含非 ASCII 字符时
+自动改用项目所在盘根目录下的纯英文真实路径 `D:\clp_data\vector\chroma_db`，也可用环境变量 `CHROMA_DIR` 指定。
+
 ### 关键路径映射（`config.py`）
 
 | 配置项 | 新路径 | 说明 |
 |---|---|---|
 | `CHUNKS_PATH` | `data/processed/criminal_law_chunks.jsonl` | 507 条法条切片 |
-| `CHROMA_DIR` | `data/vector/chroma_db` | Chroma 持久化目录 |
+| `CHROMA_DIR` | `data/vector/chroma_db`；项目路径含非 ASCII 字符时为项目所在盘根目录下的 `clp_data\vector\chroma_db`（本机 `D:\clp_data\vector\chroma_db`） | Chroma 持久化目录，必须只含 ASCII 字符且为真实磁盘路径（原因见下） |
 | `CASE_INDEX_PATH` | `data/processed/case_index.jsonl` | 判例元数据（BM25 + 展示卡片） |
 | `CASE_SOURCE_DEFAULT` | `data/raw/all.json` | 判例建库默认数据源 |
 | `EMBED_MODEL` / `RERANKER_MODEL` | `models/bge-base-zh-v1.5` / `models/bge-reranker-v2-m3` | 向量 / 重排模型 |
@@ -69,7 +78,9 @@ langgraph/
 ## 3. 分层架构
 
 ```
-L1 接入层   CLI(main.py) / REST API(app.api.server) / Web 调试台(frontend/index.html)
+L1 接入层   桌面客户端(desktop/ClpShell.cs + frontend/) / CLI(main.py) / REST API(app.api.server)
+           桌面客户端：启动器 app/client/launcher.py 起 127.0.0.1 上的 API，外壳以虚拟主机 clp.localhost 加载界面；
+           导出文件、打开文件、写剪贴板走宿主桥（postMessage），不依赖浏览器能力
    ↓
 L2 编排层   LangGraph 状态图(builder/runner) —— router→gate→adversarial→analyze→[draft]→validate→finalize
    ↓
@@ -77,7 +88,7 @@ L3 工具层   MCP law.* 工具(app.mcp_server) —— 检索/条号/范围/判�
    ↓
 L4 检索层   embedder + bm25 + fusion(RRF) + reranker + retriever + context   (app.rag)
    ↓
-L5 知识层   Chroma(data/vector/chroma_db) / 法条切片(data/processed) / 判例(data/raw,data/processed)
+L5 知识层   Chroma(config.CHROMA_DIR) / 法条切片(data/processed) / 判例(data/raw,data/processed)
    ↓
 L6 工程层   配置中心 / 审计日志 / PII 脱敏 / 输出护栏 / 流式 / 限流 / 鉴权多租户
 ```
@@ -216,13 +227,17 @@ State 是节点间**唯一的通信总线**，设计三原则：
 ## 11. 构建与运行
 
 ```bash
-# 运行时（Web 调试台 + REST API）
+# 运行时（桌面客户端：原生窗口，无需浏览器；首次启动自动编译外壳）
+.venv\Scripts\python.exe main.py --app [--mock] [--env prod] [--devtools]
+# 或双击 start_client.bat
+
+# 纯 REST API（供第三方系统集成；只提供接口，不提供页面）
 .venv\Scripts\python.exe main.py --serve [--mock] [--env prod] [--port 9000]
 
-# 重建数据资产（向量库/判例库缺失时）
-.venv\Scripts\python.exe scripts/chunk_criminal_law.py     # 刑法 .doc → 法条切片
-.venv\Scripts\python.exe scripts/build_chroma.py           # 切片 → data/vector/chroma_db
-.venv\Scripts\python.exe scripts/build_case_index.py        # 数据集 → 判例检索库
+# 重建数据资产（向量库/判例库缺失时；脚本要 import config，须带 PYTHONPATH=.）
+PYTHONPATH=. .venv\Scripts\python.exe scripts/chunk_criminal_law.py     # 刑法 .doc → 法条切片
+PYTHONPATH=. .venv\Scripts\python.exe scripts/build_chroma.py           # 切片 → 法条集合 criminal_law
+PYTHONPATH=. .venv\Scripts\python.exe scripts/build_case_index.py        # 数据集 → 判例集合 criminal_cases
 
 # 量化评测
 .venv\Scripts\python.exe -m app.eval.run_eval --eval all --out-dir data/eval
@@ -255,7 +270,7 @@ State 是节点间**唯一的通信总线**，设计三原则：
 | [HIGHLIGHTS.md](HIGHLIGHTS.md) | 项目亮点与面试答辩指南：项目做了什么 / 多 Agent 体现 / LangGraph 落点 / 创新点评估 / 高频追问 |
 | **ARCHITECTURE.md**（本文） | 架构总览：目录布局、分层、工作流、State、场景、鉴权、工程化 |
 | [USER_GUIDE.md](USER_GUIDE.md) | 使用说明：环境、CLI、REST API、配置、典型流程、FAQ |
-| [UI_GUIDE.md](UI_GUIDE.md) | 网页工作台逐控件详解（三入口 / 会话 / HITL / 报告卡片 / 导出） |
+| [UI_GUIDE.md](UI_GUIDE.md) | 桌面客户端逐控件详解（导航 / 卷宗 / 研判纸张 / HITL 复核 / 导出） |
 | [MCP_TOOLS.md](MCP_TOOLS.md) | MCP 工具层接口参考：参数、返回信封、错误码、两种调用方式 |
 | [RAG.md](RAG.md) | 检索管线设计与调参手册：改写 / 混合召回 / RRF / 重排 / 上下文补全 |
 | [ENTERPRISE_REVIEW.md](ENTERPRISE_REVIEW.md) | 企业级深度评估报告：代码质量审查、功能缺失清单、Harness/Dify 生态集成、P0–P3 改进路线图 |

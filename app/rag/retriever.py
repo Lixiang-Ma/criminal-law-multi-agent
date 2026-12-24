@@ -169,21 +169,26 @@ def hybrid_search(
 
     # ---------- 2) RRF 融合 + 3) 交叉编码器精排（公共管线，与判例检索共用） ----------
     # 法条侧重排用条文原文 text；get_doc_text 返回 None 的 id 会被管线跳过。
-    final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores, pipe_degraded, pipe_timings = (
-        pipeline.fuse_and_rerank(
-            query, vec_hits, bm_hits, top_k, use_hybrid, use_rerank,
-            get_doc_text=lambda aid: (store.get_chunk_by_id(aid) or {}).get("text", ""),
-        )
+    (
+        final_ids, vec_scores, bm_scores, rrf_scores, rerank_scores,
+        norm_scores, score_scale, pipe_degraded, pipe_timings,
+    ) = pipeline.fuse_and_rerank(
+        query, vec_hits, bm_hits, top_k, use_hybrid, use_rerank,
+        get_doc_text=lambda aid: (store.get_chunk_by_id(aid) or {}).get("text", ""),
     )
     degraded.extend(pipe_degraded)
     timings.update(pipe_timings)
 
     # ---------- 4) 结果兜底 ----------
+    # 兜底项不进 rrf/rerank 分数字典（它们没参与融合），否则 score 恒为 0 会被
+    # 下游误读成"相关性为 0"。故单独记录兜底向量相似度，并如实标注 match_source。
+    fallback_scores: Dict[str, float] = {}
     if len(final_ids) < config.MCP_MIN_RESULTS and config.MCP_DEGRADE_ON_ERROR:
         try:
             fb = _vector_recall(query, config.MCP_FALLBACK_TOP_K, None)
             extra = [i for i, _ in fb if i not in final_ids]
             if extra:
+                fallback_scores = {i: s for i, s in fb if i in extra}
                 final_ids.extend(extra[: config.MCP_FALLBACK_TOP_K])
                 degraded.append("fallback_global_vector_recall")
         except Exception as e:  # noqa: BLE001
@@ -197,21 +202,35 @@ def hybrid_search(
             continue
         item = store.to_article_dict(ck, snippet_chars)
         in_v, in_b = aid in vec_scores, aid in bm_scores
+        in_fb = aid in fallback_scores
+        if in_fb:
+            # 兜底项：只有向量相似度（cosine sim 可能因浮点略越界，裁剪后入 [0,1]）
+            relevance = min(1.0, max(0.0, float(fallback_scores[aid])))
+            match_source = "fallback"
+        else:
+            relevance = norm_scores.get(aid, 0.0)
+            match_source = (
+                "hybrid" if in_v and in_b else ("vector" if in_v else "bm25")
+            )
         item.update(
             {
                 "rank": rank,
-                "score": round(
-                    rerank_scores.get(aid, rrf_scores.get(aid, 0.0)), 6
-                ),
-                "match_source": (
-                    "hybrid" if in_v and in_b else ("vector" if in_v else "bm25")
-                ),
+                # 【对外契约】score 恒为 [0,1] 相关性分，与 RETRIEVAL_MIN_SCORE 同量纲。
+                # 历史 bug：这里曾直接吐 rerank 原始 logit（未按概率归一化）或 RRF 原始分
+                # （≈0.016），而下游按 [0,1] 设阈值 0.30 → 关掉 rerank 时全部误判为低置信。
+                "score": round(relevance, 6),
+                "score_scale": "fallback_vector" if in_fb else score_scale,
+                "match_source": match_source,
                 "scores": {
                     "vector": round(vec_scores[aid], 6) if in_v else None,
                     "bm25": round(bm_scores[aid], 6) if in_b else None,
                     "rrf": round(rrf_scores.get(aid, 0.0), 6),
                     "rerank": (
                         round(rerank_scores[aid], 6) if aid in rerank_scores else None
+                    ),
+                    "relevance": round(relevance, 6),
+                    "fallback_vector": (
+                        round(fallback_scores[aid], 6) if in_fb else None
                     ),
                 },
             }
@@ -228,15 +247,18 @@ def hybrid_search(
 
     return {
         "items": items,
-        "strategy": _strategy(use_hybrid, use_rerank, top_k, recall_n, filters, enrich_context),
+        "strategy": _strategy(use_hybrid, use_rerank, top_k, recall_n, filters,
+                              enrich_context, score_scale),
         "degraded": degraded,
         "timings_ms": timings,
     }
 
 
-def _strategy(use_hybrid, use_rerank, top_k, recall_n, filters, enrich_context=False) -> Dict[str, Any]:
+def _strategy(use_hybrid, use_rerank, top_k, recall_n, filters,
+              enrich_context=False, score_scale="none") -> Dict[str, Any]:
     """记录生效策略——同样的 query + 同样的 strategy 必须能复现同样的结果。"""
     return {
+        "score_scale": score_scale,     # 本次 score 的量纲来源：rerank / rrf / none
         "use_hybrid": use_hybrid,
         "use_rerank": use_rerank and reranker.is_available(),
         "top_k": top_k,

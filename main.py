@@ -16,6 +16,8 @@
   python main.py --render-mermaid                                        # 打印 Mermaid 拓扑
   python main.py --serve --mock                                           # 启动 REST API（MOCK 模式，免密钥）
   python main.py --serve --env prod --port 9000                          # 生产环境启动 API
+  python main.py --app                                                    # 启动桌面客户端（原生窗口，无需浏览器）
+  python main.py --app --mock                                             # 桌面客户端 + MOCK 模式
 """
 from __future__ import annotations
 
@@ -79,7 +81,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--serve", action="store_true",
                    help="启动统一 RESTful API 服务（默认 0.0.0.0:8000，可用 --host/--port 覆盖）")
     p.add_argument("--host", default=None, help="API 监听地址（--serve 时生效）")
-    p.add_argument("--port", type=int, default=None, help="API 监听端口（--serve 时生效）")
+    p.add_argument("--port", type=int, default=None, help="API 监听端口（--serve / --app 时生效）")
+    p.add_argument("--app", action="store_true",
+                   help="启动桌面客户端：原生窗口 + 本机 API（127.0.0.1），窗口关闭即退出")
+    p.add_argument("--save-dir", default=None,
+                   help="（--app）导出文件直接写入该目录，不弹保存对话框（自动化验收用）")
+    p.add_argument("--automation", default=None,
+                   help="（--app）自动化驱动目录（含 driver.js），用于端到端验收（仅调试）")
+    p.add_argument("--devtools", action="store_true", help="（--app）打开 WebView2 开发者工具（F12）")
     p.add_argument("--env", default=None,
                    choices=["dev", "test", "prod"],
                    help="运行环境：dev / test / prod（覆盖 APP_ENV 环境变量）")
@@ -201,6 +210,13 @@ def main(argv: list = None) -> int:
     _safe_utf8()
     argv = argv if argv is not None else sys.argv[1:]
     args = _build_parser().parse_args(argv)
+
+    # 桌面客户端：--app 时不走 _load()，界面外壳必须先于服务启动（见 app/client/launcher.py）
+    if args.app:
+        from app.client.launcher import launch
+        return launch(port=args.port, save_dir=args.save_dir,
+                      automation=args.automation, debug=args.devtools)
+
     config, run, stream_graph, summarize, render_mermaid, server = _load()
 
     if args.serve:

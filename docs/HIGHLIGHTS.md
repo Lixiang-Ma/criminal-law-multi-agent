@@ -33,8 +33,8 @@
 ### 1.2 架构分层（五层）
 
 ```
-前端层   frontend/index.html（单文件原生 JS：SSE 实时渲染、报告卡、HITL 复核卡、控辩对抗卡）
-  │        REST + SSE（零依赖 http.server，同源托管）
+客户端层 desktop/ClpShell.cs（WinForms + WebView2 原生外壳）+ frontend/（React/htm：SSE 实时渲染、研判纸张、HITL 复核单、控辩对抗、宿主桥）
+  │        REST + SSE（零依赖 http.server，只监听 127.0.0.1）；导出/打开文件/写剪贴板走宿主桥
 接口层   app/api/server.py（query / resume / cases / auth / export）
   │
 编排层   app/graph/（LangGraph：builder 装配 12 节点 + runner 驱动流式 + state 45 字段）

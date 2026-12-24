@@ -51,8 +51,19 @@ def _interrupt_fn():
 def _review_reasons(state: GraphState) -> List[str]:
     """把"为什么要人复核"讲清楚——律师需要知道系统在担心什么，才知道重点看哪里。"""
     reasons: List[str] = []
-    if state.get("risk_level") == "high":
-        reasons.append(f"研判风险等级为「高」：{state.get('analysis', {}).get('risk_reason', '') or '未说明'}")
+    # 【为什么看 risk_declared 而不是 risk_level】
+    # analyze 会把两者解耦：risk_declared 是模型原始判定（是否触及重罪，用于门控），
+    # risk_level 是按结论确信度封顶后的展示值（"无法认定"时会被压到 medium）。
+    # 复核理由讲的是"系统在担心什么"，必须看门控值——否则会出现人被 interrupt 叫停、
+    # 却看不到任何理由。文案也相应改为"触及重罪"，不再写"风险等级为高"，
+    # 以免与报告头部的 🟠中 自相矛盾。
+    ana_risk = state.get("analysis") or {}
+    declared = ana_risk.get("risk_declared") or state.get("risk_level")
+    if declared == "high":
+        reasons.append(
+            f"研判触及重罪（法定刑上限高，模型原始判定为高）："
+            f"{ana_risk.get('risk_reason') or '未说明'}"
+        )
 
     rep = state.get("validation_report") or {}
     if rep and not state.get("validation_passed"):
@@ -92,7 +103,10 @@ def _draft_preview(state: GraphState) -> str:
         )
         return (f"【事实梳理】{str(ana.get('fact_summary', ''))[:300]}\n"
                 f"【候选罪名】{charges or '无'}\n"
-                f"【风险】{ana.get('risk_level', '?')} - {str(ana.get('risk_reason', ''))[:200]}")
+                # 风险理由放宽到 320 字：提示词要求它必须同时写明「法定刑上限」与
+                # 「不代表本案已构成犯罪」两句，200 字会被截断成只留前半句，
+                # 反而坐实"高等级 = 已认定构成"的误读。
+                f"【风险】{ana.get('risk_level', '?')} - {str(ana.get('risk_reason', ''))[:320]}")
     arts = [a for a in (state.get("retrieved_articles") or []) if a.get("doc_type") != "判例"]
     return f"（无研判结论）本轮召回 {len(arts)} 条法条：" + "、".join(
         str(a.get("article_ref", "")) for a in arts[:8] if a.get("article_ref")

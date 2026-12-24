@@ -141,10 +141,21 @@ def _decision_with_reviewer(req: "schemas.ResumeRequest",
 def pending_review(session_id: str,
                    principal: Optional["auth_mod.Principal"] = None
                    ) -> Optional[Dict[str, Any]]:
-    """查询会话是否正卡在人工复核（前端刷新后恢复待办卡片）。"""
+    """查询会话是否正卡在人工复核（客户端重启后恢复待办卡片）。只返回中断载荷。"""
+    return pending_state(session_id, principal)["interrupt"]
+
+
+def pending_state(session_id: str,
+                 principal: Optional["auth_mod.Principal"] = None
+                 ) -> Optional[Dict[str, Any]]:
+    """
+    查询会话是否正卡在人工复核，并取回完整现场：
+      interrupt / answer（待复核的完整报告）/ citations / timeline / meta / summary。
+    客户端据此在重启后原样还原"报告 + 复核单"，复核人无需盲批。
+    """
     sid = (auth_mod.namespace_session(principal.tenant_id, session_id)
            if principal else session_id)
-    return runner.pending_interrupt(sid)
+    return runner.pending_snapshot(sid)
 
 
 def _pack_result(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -191,6 +202,8 @@ def health() -> Dict[str, Any]:
             "model": config.DEEPSEEK_MODEL,
             "warmup_on_build": config.GRAPH_WARMUP_ON_BUILD,
             "mock": config.LLM_MOCK,
+            # 客户端据此决定登录页是否提供「免登录进入」（AUTH_ENABLED=0 的调试部署）
+            "auth": "on" if config.AUTH_ENABLED else "off",
         }
     except Exception as e:  # noqa: BLE001
         return {"status": "error", "error": str(e)[:200]}

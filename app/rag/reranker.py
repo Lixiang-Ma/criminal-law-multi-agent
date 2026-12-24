@@ -13,8 +13,9 @@ L4 · 交叉编码器重排（bge-reranker-v2-m3）
 from __future__ import annotations
 
 import logging
+import math
 import threading
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import config
 
@@ -93,6 +94,42 @@ def warmup() -> bool:
         return False
 
 
+def sigmoid(x: float) -> float:
+    """logit → 概率，映射到 (0,1)。x 极大/极小时做数值裁剪，避免 OverflowError。"""
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x)) if x < 60 else 1.0
+    ex = math.exp(x) if x > -60 else 0.0
+    return ex / (1.0 + ex)
+
+
+def to_unit_interval(scores: Dict[str, float]) -> Dict[str, float]:
+    """
+    【量纲归一化】把交叉编码器的原始输出统一压到 [0,1]，供置信度闸门与阈值比较使用。
+
+    为什么必须做这一步：
+      交叉编码器的 predict() 返回的是【logit】还是【已 sigmoid 的概率】，取决于
+      模型 config 的 num_labels 与 sentence-transformers 的默认激活函数——这是
+      模型侧的实现细节，随版本/权重包漂移。下游却拿它跟 RERANK_MIN_SCORE=0.05、
+      RETRIEVAL_MIN_SCORE=0.30 这类【按 [0,1] 语义设定】的阈值做比较。
+      一旦输出是 logit（典型区间约 [-10, 10]），阈值语义就整体失真：
+      "不相关"的结果也会得到 0.9+ 的伪高分，或者反过来全部被判为低置信。
+
+    归一化策略（RERANK_SCORE_SPACE 控制）：
+      auto      —— 出现任何越界值（<0 或 >1）即判定为 logit，整体走 sigmoid；
+                   否则视为已归一化的概率，原样通过（保持排序与数值不变）。
+      logit     —— 无条件 sigmoid（模型明确输出 logit 时显式指定）。
+      probability —— 无条件裁剪到 [0,1]（模型明确输出概率时显式指定）。
+    """
+    if not scores:
+        return {}
+    mode = (getattr(config, "RERANK_SCORE_SPACE", "auto") or "auto").lower()
+    vals = list(scores.values())
+
+    if mode == "logit" or (mode == "auto" and (min(vals) < 0.0 or max(vals) > 1.0)):
+        return {k: round(sigmoid(float(v)), 6) for k, v in scores.items()}
+    return {k: round(min(1.0, max(0.0, float(v))), 6) for k, v in scores.items()}
+
+
 def apply_rerank_filter(
     ranked: List[Tuple[str, float]], min_score: float
 ) -> List[Tuple[str, float]]:
@@ -102,8 +139,14 @@ def apply_rerank_filter(
     min_score <= 0 视为不过滤（直接返回原序）。
     过滤后若【全部被淘汰】则回退到原 ranked——宁可保留噪声也不让召回归零，
     召回数为 0 比召回少量低分条文更危险（后者至少还能兜底，前者直接走 fallback）。
+
+    【阈值比较在归一化空间进行】RERANK_MIN_SCORE 是按 [0,1] 相关性语义设定的，
+    而 ranked 里的分数可能是 logit。若直接拿 logit 与 0.05 比较，语义随模型输出
+    空间漂移（logit≥0.05 ≈ 概率≥0.51，比预期严格得多）。故先做量纲归一化再比较，
+    但【返回原始分】——原始分要落审计（scores.rerank），不能被归一化覆盖。
     """
     if not ranked or min_score <= 0:
         return ranked
-    kept = [(aid, s) for aid, s in ranked if s >= min_score]
+    norm = to_unit_interval(dict(ranked))
+    kept = [(aid, s) for aid, s in ranked if norm.get(aid, 0.0) >= min_score]
     return kept if kept else ranked

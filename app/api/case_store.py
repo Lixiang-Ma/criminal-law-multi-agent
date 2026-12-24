@@ -25,7 +25,7 @@ _DB_INIT = False
 
 
 def _db_path() -> str:
-    return config.resolve_path("data/runtime/cases.sqlite")
+    return config.resolve_path(os.getenv("CASE_DB", "data/runtime/cases.sqlite"))
 
 
 def _conn() -> sqlite3.Connection:
@@ -192,19 +192,23 @@ def create(
 
 
 def list_cases(tenant_id: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
+    """列出案件（按更新时间倒序）。每行附带 report_count / doc_count：
+    列表页要显示"几份报告"，以前这里只给案件本体的列，界面上只能显示 0。"""
     conn = _conn()
     try:
+        sql = (
+            "SELECT c.*, "
+            "(SELECT COUNT(*) FROM case_reports r "
+            " WHERE r.tenant_id=c.tenant_id AND r.case_id=c.id) AS report_count, "
+            "(SELECT COUNT(*) FROM case_docs d "
+            " WHERE d.tenant_id=c.tenant_id AND d.case_id=c.id) AS doc_count "
+            "FROM cases c WHERE c.tenant_id=?"
+        )
+        args: List[Any] = [tenant_id]
         if status:
-            rows = conn.execute(
-                "SELECT * FROM cases WHERE tenant_id=? AND status=? "
-                "ORDER BY updated_at DESC",
-                (tenant_id, status),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM cases WHERE tenant_id=? ORDER BY updated_at DESC",
-                (tenant_id,),
-            ).fetchall()
+            sql += " AND c.status=?"
+            args.append(status)
+        rows = conn.execute(sql + " ORDER BY c.updated_at DESC", args).fetchall()
         return [_row_to_dict(r) for r in rows]
     finally:
         conn.close()
@@ -222,6 +226,9 @@ def get(tenant_id: str, case_id: str) -> Optional[Dict[str, Any]]:
         d = _row_to_dict(row)
         d["reports"] = list_reports(tenant_id, case_id)
         d["docs"] = list_docs(tenant_id, case_id)
+        # 与 list_cases 同形：无论从哪个入口拿到案件，都带着这两个计数
+        d["report_count"] = len(d["reports"])
+        d["doc_count"] = len(d["docs"])
         return d
     finally:
         conn.close()

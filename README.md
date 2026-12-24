@@ -19,7 +19,7 @@
 | 7 | 控辩对抗式推演（旗舰创新）：控方 / 辩方 / 合成三段人格化推演，分歧焦点驱动研判 | 研判 / 文书意图自动触发（retrieval 查条文不走对抗） |
 | 8 | 真实人工复核 HITL：`interrupt()` 挂起链路，人工 ✅通过 / 🟠要求修改 / ⛔退回，`Command(resume)` 恢复 | 校验不达标或触发 RISK_HUMAN_REVIEW 时 |
 | 9 | 判例并入事实域：法条 + 判例统一 `retrieved_articles`（法条优先、判例补充），类型感知去重 | 研判 / 文书意图（`case.search_precedents` 联动） |
-| 10 | 三类接入方式：CLI / 零依赖 REST API / 单文件 Web 调试台 | — |
+| 10 | 三类接入方式：桌面客户端 / CLI / 零依赖 REST API | — |
 
 ---
 
@@ -37,8 +37,11 @@ langgraph/
 │   ├── eval/             # JuDGE 量化评测台
 │   ├── observability/    # 审计日志 / 结构化埋点
 │   ├── security/         # JWT / RBAC / PII 脱敏 / 输出护栏
+│   ├── client/           # 桌面客户端启动器（launcher.py：起本机服务 → 开原生窗口 → 关窗即停服务）
 │   └── storage.py        # SQLite 连接工厂（统一并发配置）
-├── frontend/             # 单文件 Web 调试台（index.html）
+├── desktop/              # 原生外壳（ClpShell.cs，WinForms + WebView2）与编译脚本 build.py
+├── frontend/             # 客户端界面资源（index.html / core.js / app.js / consult.js / pages.js / app.css）
+├── start_client.bat      # 双击启动桌面客户端（不弹命令行窗口）
 ├── tests/                # 冒烟测试 / 校验脚本
 ├── scripts/              # 离线构建脚本（一次性，非运行时依赖）
 │   ├── chunk_criminal_law.py   # 刑法 .doc → 法条切片
@@ -67,7 +70,7 @@ langgraph/
     ├── HIGHLIGHTS.md     # 项目亮点与面试答辩指南（多 Agent / LangGraph 体现 / 创新点）
     ├── ARCHITECTURE.md   # 系统架构与目录布局（权威参考）
     ├── USER_GUIDE.md     # 使用说明（CLI / REST API / 配置 / FAQ）
-    ├── UI_GUIDE.md       # 网页工作台逐控件详解
+    ├── UI_GUIDE.md       # 桌面客户端逐控件详解
     ├── MCP_TOOLS.md      # MCP 工具层接口参考
     ├── RAG.md            # 检索管线设计与调参手册
     └── ENTERPRISE_REVIEW.md  # 企业级深度评估报告（架构/工程化/生态集成/改进路线图）
@@ -89,14 +92,26 @@ echo DEEPSEEK_API_KEY=sk-xxxx > .env
 # 离线调试免 Key：所有命令加 --mock
 ```
 
-### 2. 启动 Web 调试台（最常用）
+### 2. 启动桌面客户端（最常用）
+
+双击 `start_client.bat`，或在项目根目录执行：
+
+```bash
+.venv\Scripts\python.exe main.py --app          # 真实模式（需在 .env 配置 DEEPSEEK_API_KEY）
+.venv\Scripts\python.exe main.py --app --mock   # 离线调试：本地假 LLM，免密钥
+```
+
+客户端以原生窗口打开，不经过浏览器：启动器在本机回环地址起 API，外壳（WinForms + WebView2）加载界面，
+关闭窗口时服务随之停止。界面没有网页入口，API 也不对外托管页面。
+
+### 3. 纯 API 服务（供第三方系统集成）
 
 ```bash
 .venv\Scripts\python.exe main.py --serve --mock
-# 浏览器打开 http://localhost:8000/
+# 接口根地址 http://localhost:8000/api/v1 ，只提供接口，不提供页面
 ```
 
-### 3. 命令行
+### 4. 命令行
 
 ```bash
 .venv\Scripts\python.exe main.py --mock "刑法第234条的内容是什么"
@@ -105,13 +120,22 @@ echo DEEPSEEK_API_KEY=sk-xxxx > .env
 .venv\Scripts\python.exe main.py --chat
 ```
 
-### 4. 重建数据资产（可选，向量库缺失时）
+### 5. 重建数据资产（可选，向量库缺失时）
+
+脚本要 `import config`，必须把项目根放进模块路径，否则报 `ModuleNotFoundError: No module named 'config'`：
 
 ```bash
-.venv\Scripts\python.exe scripts/chunk_criminal_law.py   # .doc → 法条切片（需先备好 data/raw/criminal_law_extracted.txt）
-.venv\Scripts\python.exe scripts/build_chroma.py         # 切片 → data/vector/chroma_db
-.venv\Scripts\python.exe scripts/build_case_index.py      # 数据集 → 判例检索库
+PYTHONPATH=. .venv/Scripts/python.exe scripts/chunk_criminal_law.py   # .doc → 法条切片（需先备好 data/raw/criminal_law_extracted.txt）
+PYTHONPATH=. .venv/Scripts/python.exe scripts/build_chroma.py         # 切片 → 法条集合 criminal_law
+PYTHONPATH=. .venv/Scripts/python.exe scripts/build_case_index.py     # 数据集 → 判例集合 criminal_cases（会覆盖 case_index.jsonl，先备份）
 ```
+
+**向量库目录必须只含 ASCII 字符，且必须是磁盘上的真实路径。** 实测 chromadb 1.5.9 在含中文的目录下写不出
+HNSW 数据文件，下次启动加载即报 `Error loading hnsw index`，向量召回整体失效；另外 `%LOCALAPPDATA%` 下的目录
+会被某些运行环境重定向到应用容器内部，在那里建好的库外部进程完全看不到（报 `Collection [...] does not exist`）。
+`config.CHROMA_DIR` 因此按此规则定位：项目路径为纯英文时用 `data/vector/chroma_db`；含非 ASCII 字符时用项目所在盘
+根目录下的 `clp_data\vector\chroma_db`（本机为 `D:\clp_data\vector\chroma_db`）；也可用环境变量 `CHROMA_DIR` 指定。
+详见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
 ---
 
@@ -121,7 +145,8 @@ echo DEEPSEEK_API_KEY=sk-xxxx > .env
 - **多 Agent**：同模型 + 多角色人格化（router / rewrite / retrieve 规划 / 控辩对抗三 agent / analyze / draft / validate 语义闸门），控辩对抗三段独立 system prompt
 - **检索**：bge-base-zh 向量召回 + BM25 稀疏召回 → RRF 融合 → bge-reranker-v2-m3 精排
 - **知识源**：《刑法》507 条（Chroma 向量库）+ JuDGE 判决书判例库
-- **接口**：零依赖 `http.server` + SSE（同源托管前端）
+- **接口**：零依赖 `http.server` + SSE；桌面客户端通过 WebView2 宿主桥接（导出文件、打开文件、写剪贴板）
+- **客户端**：Python 启动器 + WinForms/WebView2 原生外壳（`csc.exe` 现场编译，无第三方构建依赖）
 - **存储**：SQLite（auth / cases / checkpoints），零 ORM、WAL + busy_timeout 统一并发
 - **工程化**：JWT 多租户 + RBAC、PII 脱敏、输出护栏、审计日志、三套环境（dev/test/prod）
 
@@ -133,8 +158,8 @@ echo DEEPSEEK_API_KEY=sk-xxxx > .env
 |---|---|
 | [docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md) | **项目亮点与面试答辩指南**：项目做了什么 / 多 Agent 体现在哪 / LangGraph 怎么体现 / 创新点诚实评估 / 高频追问应答 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统架构、目录布局、分层、LangGraph 工作流与 State、场景路由、鉴权多租户、工程化、评测 |
-| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | 使用方式（CLI / REST API / Web）、环境准备、配置中心、典型流程、FAQ |
-| [docs/UI_GUIDE.md](docs/UI_GUIDE.md) | 网页工作台逐控件详解：三入口、会话管理、HITL 复核、报告卡片、导出 |
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | 使用方式（桌面客户端 / CLI / REST API）、环境准备、配置中心、典型流程、FAQ |
+| [docs/UI_GUIDE.md](docs/UI_GUIDE.md) | 桌面客户端逐控件详解：导航、卷宗、会话、HITL 复核、报告卡、导出与复制 |
 | [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) | MCP 工具层接口参考：4 个工具的参数、返回信封、错误码、两种调用方式 |
 | [docs/RAG.md](docs/RAG.md) | 检索管线设计与调参：多轮改写、混合召回、RRF 融合、重排、上下文补全 |
 | [docs/ENTERPRISE_REVIEW.md](docs/ENTERPRISE_REVIEW.md) | 企业级深度评估：代码质量、功能缺失清单、Harness/Dify 生态集成、P0–P3 改进路线图 |

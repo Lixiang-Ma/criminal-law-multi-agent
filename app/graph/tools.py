@@ -15,6 +15,7 @@ L2 → L3 · MCP 工具调用适配器
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -116,6 +117,34 @@ def extract_articles(env: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
+def _relevance_score(item: Dict[str, Any]) -> Optional[float]:
+    """
+    把条目上的 score 收敛成 [0,1] 的相关性分；无分（浏览模式）返回 None。
+
+    【为什么这里还要再做一次兜底归一化】
+    检索侧（app/rag/pipeline）已经统一过量纲，但本函数的输入并不总来自那里：
+      · filter_search 的浏览模式、判例卡片、单元测试与 mock 信封都可能直接构造 item；
+      · 一旦某个来源漏做归一化，这里若照单全收，就会重演"logit 被当成概率"的事故。
+    所以归一化做成【幂等的】——已归一化的值原样通过，越界值按 logit 处理走 sigmoid，
+    保证无论上游怎么变，输出到闸门的永远是 [0,1] 的数。
+    """
+    raw = item.get("score")
+    if raw is None:
+        return None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if v != v:                                       # NaN
+        return None
+    if v < 0.0 or v > 1.0:                           # 未归一化的原始分（多为 rerank logit）
+        try:
+            v = 1.0 / (1.0 + math.exp(-v))
+        except OverflowError:
+            v = 1.0 if v > 0 else 0.0
+    return min(1.0, max(0.0, v))
+
+
 def confidence_of(articles: List[Dict[str, Any]], env: Dict[str, Any]) -> float:
     """
     估算检索置信度（0~1），供质量闸门判断是否需要重试或降级。
@@ -123,6 +152,14 @@ def confidence_of(articles: List[Dict[str, Any]], env: Dict[str, Any]) -> float:
     设计考量：精准定位命中即 1.0（条号匹配是确定性的，没有"可能不对"）；
     语义检索则以首条得分为主、命中数为辅——只有一条勉强命中时应当降低置信，
     避免下游 Agent 拿着单薄依据做出笃定结论。
+
+    【量纲约定】首条得分必须是 [0,1] 的相关性分，才能与 RETRIEVAL_MIN_SCORE 比较。
+    历史 bug：这里曾直接把 item["score"] 当概率用，而该字段在 rerank 开启时是
+    交叉编码器原始输出、关闭时是 RRF 原始分（k=60 时约 0.016），与按 [0,1] 语义
+    设定的 0.30 阈值完全不可比 → reranker 不可用时每个查询都被判成"低置信"，
+    白白跑两轮放宽重试并最终强制转人工。现在：
+      · 分数入参先过 _relevance_score 做幂等归一化；
+      · 未走 rerank 时再乘 RETRIEVAL_NO_RERANK_DISCOUNT（排名信号 ≠ 相关性概率）。
     """
     if not articles:
         return 0.0
@@ -130,13 +167,17 @@ def confidence_of(articles: List[Dict[str, Any]], env: Dict[str, Any]) -> float:
     if tool == "law.get_article_by_number":
         return 1.0
 
-    top = articles[0].get("score")
+    top = _relevance_score(articles[0])
     if top is None:
         return 0.6                                   # 浏览模式无分数，给中性值
-    try:
-        top = float(top)
-    except (TypeError, ValueError):
-        return 0.6
+
+    # 仅当 rerank 真正生效时才把首条分当"相关性概率"用
+    scale = articles[0].get("score_scale")
+    if scale is None:
+        scale = ((env.get("data") or {}).get("strategy") or {}).get("score_scale")
+    if scale != "rerank":
+        top *= max(0.0, min(1.0, getattr(config, "RETRIEVAL_NO_RERANK_DISCOUNT", 0.8)))
+
     # 命中数因子：1 条 0.85 权重，≥3 条满权重
     count_factor = min(1.0, 0.85 + 0.075 * (len(articles) - 1))
     return round(min(1.0, top * count_factor), 4)

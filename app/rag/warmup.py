@@ -62,6 +62,15 @@ def preload(with_rerank: bool = None, verbose: bool = False) -> Dict[str, Any]:
     if with_rerank:
         _step("reranker", lambda: reranker.rerank("预热", [("art_0", "预热文本")], 1))
 
+    # 判例侧（类案检索）：集合打开、2505 条元数据读取、BM25 建索引都要在启动时做完。
+    # 未建库 / 集合打不开时这一段会失败——记为失败但不影响法条检索的可用性。
+    if config.CASE_SEARCH_ENABLED:
+        from app.rag import case_retriever
+
+        _step("case_records", lambda: case_retriever.get_case_records())
+        _step("case_chroma", lambda: case_retriever.get_case_collection())
+        _step("case_bm25_index", lambda: case_retriever._get_bm25())
+
     report["total_ms"] = sum(v["ms"] for v in report.values() if isinstance(v, dict))
     _warmed = all(v["ok"] for v in report.values() if isinstance(v, dict))
     logger.info("预热完成 total=%dms ok=%s", report["total_ms"], _warmed)

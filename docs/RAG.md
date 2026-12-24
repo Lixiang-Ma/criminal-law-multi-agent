@@ -134,7 +134,7 @@ RRF 失败 → 单通道；BM25 失败 → 纯向量；向量失败 → 纯 BM25
 | 资产 | 路径 | 重建命令 |
 |---|---|---|
 | 法条切片（507 条） | `data/processed/criminal_law_chunks.jsonl` | `python scripts/chunk_criminal_law.py` |
-| 向量库（法条 + 判例集合） | `data/vector/chroma_db/` | `python scripts/build_chroma.py` |
+| 向量库（法条 + 判例集合） | `config.CHROMA_DIR`：项目路径为纯 ASCII 时是 `data/vector/chroma_db/`，含中文时是项目所在盘根目录下的 `clp_data/vector/chroma_db/`（本机 `D:\clp_data\vector\chroma_db/`）。目录必须只含 ASCII 且为真实磁盘路径，否则 HNSW 数据文件写不出来或外部进程看不到 | `PYTHONPATH=. python scripts/build_chroma.py` |
 | 判例元数据 | `data/processed/case_index.jsonl` | `python scripts/build_case_index.py` |
 
 ---

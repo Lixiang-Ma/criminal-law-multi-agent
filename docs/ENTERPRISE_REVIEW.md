@@ -105,7 +105,7 @@ def hybrid_rerank(vec_hits, bm25_hits, reranker, top_k, rrf_k=60): ...
 | F13 | ⭐⭐ | **熔断与降级预案** | 仅 `API_REQUEST_TIMEOUT=120s` | 上游 DeepSeek 故障时无熔断，雪崩风险 |
 | F14 | ⭐⭐ | **插件机制** | 新增 Agent 需改 builder/routers/state/prompts 四处 | 扩展成本高，无法第三方接入 |
 | F15 | ⭐⭐ | **文书质量评测** | JuDGE 仅覆盖检索与罪名 | 文书/校验/HITL 端到端无评测 |
-| F16 | ⭐ | **API 文档（OpenAPI）** | 仅手写表格 | 前端/第三方集成需读源码 |
+| F16 | ⭐ | **API 文档（OpenAPI）** | 仅手写表格 | 客户端 / 第三方集成需读源码 |
 | F17 | ⭐ | **LICENSE/CHANGELOG/CONTRIBUTING** | 全缺 | 开源/协作规范缺失 |
 
 ### 2.3 数据规模差距
@@ -215,7 +215,7 @@ Dify 是开源 LLM 应用开发平台，本项目可与其形成"互补"而非"�
 | P2-4 | **知识库热更新** | Chroma 增量 upsert API + 法条/判例版本快照 | 法条修订无需停机重建 |
 | P2-5 | **Harness Pipeline 集成** | 评测台 + 安全扫描 + 蓝绿部署接入 Harness | PR 自动跑评测门禁 |
 | P2-6 | **Dify 工具暴露** | MCP 4 工具按 Dify Tool Provider Schema 暴露 | Dify 应用可调用本法条检索 |
-| P2-7 | **OpenAPI 文档** | `server.py` 加 `/openapi.json` + Swagger UI | 前端/第三方可按文档集成 |
+| P2-7 | **OpenAPI 文档** | `server.py` 加 `/openapi.json` + Swagger UI | 客户端 / 第三方可按文档集成 |
 
 ### 🔵 P3 长期（差异化创新）
 

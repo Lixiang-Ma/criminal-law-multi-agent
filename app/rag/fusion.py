@@ -11,7 +11,7 @@ L4 · RRF（Reciprocal Rank Fusion）融合
 """
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import config
 
@@ -39,3 +39,39 @@ def rrf_fuse(
 
     fused = sorted(scores.items(), key=lambda x: x[1], reverse=True)
     return fused[:top_n] if top_n else fused
+
+
+def rrf_upper_bound(weights: Optional[Sequence[float]] = None, k: Optional[int] = None) -> float:
+    """
+    RRF 的理论最大值：某文档在所有通道都排第 1 时的得分 = Σw / (k+1)。
+
+    这是把 RRF 分压回 [0,1] 的分母。没有它，RRF 的原始数值（k=60 时约 0.016~0.033）
+    会被下游当成"相关性概率"与 0.30 之类的阈值比较，导致【任何结果都判为低置信】
+    ——这正是检索置信度量纲事故的根因：RRF 是排名信号，不是概率。
+    """
+    k = config.RRF_K if k is None else k
+    if not weights:
+        weights = [1.0]
+    total = float(sum(weights)) or 1.0
+    return total / (k + 1)
+
+
+def normalize_rrf(
+    scores: Dict[str, float],
+    weights: Optional[Sequence[float]] = None,
+    k: Optional[int] = None,
+) -> Dict[str, float]:
+    """把 RRF 分按理论最大值归一到 [0,1]：两通道均排第 1 → 1.0，单通道排第 1 → w/Σw。"""
+    if not scores:
+        return {}
+    upper = rrf_upper_bound(weights, k)
+    if upper <= 0:
+        return {key: 0.0 for key in scores}
+    out: Dict[str, float] = {}
+    for key, s in scores.items():
+        try:
+            v = float(s) / upper
+        except (TypeError, ValueError):
+            continue
+        out[key] = round(min(1.0, max(0.0, v)), 6)
+    return out

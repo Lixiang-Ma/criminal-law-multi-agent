@@ -16,7 +16,7 @@ LLM 失败时还会退回纯规则判定，保证路由节点永不阻塞主链�
 from __future__ import annotations
 
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import config
 from app.graph import prompts
@@ -25,8 +25,42 @@ from app.graph.state import GraphState
 from app.security import rbac
 
 # ---- 规则特征 ----
+# 法名前缀：允许「刑法234条」这类省略「第」的写法，但必须与法名同现才算条号
+_LAW_PREFIX = r"(?:《?\s*(?:中华人民共和国)?\s*(?:刑法|刑事诉讼法|刑诉法)\s*》?)"
+
 # 条号：覆盖「第234条」「第二百三十四条」「刑法234条」「第266条之一」
-RE_ARTICLE_NO = re.compile(r"第?\s*([0-9]{1,3}|[一二三四五六七八九十百零]{1,8})\s*条(?:之[一二三四五六七八九十]+)?")
+#
+# 【历史 bug】旧写法是 r"第?\s*(...)\s*条"，第 字可选、且没有任何上下文约束，
+# 于是口语量词被当成条号：
+#   "合同里有三条风险点" → 命中"三条" → 第3条
+#   "共3条建议"          → 命中"3条"  → 第3条
+#   "一条规定"           → 命中"一条" → 第1条
+# 后果最严重的地方在于：命中即走 query_type_hint="precise_article" →
+# 规则直达 law.get_article_by_number，绕开语义检索、且 confidence_of 对精确定位
+# 一律返回 1.0——系统会把完全错误的条文以【最高置信】呈现，且没有任何兜底。
+#
+# 修正策略：条号必须有【限定词】才成立，两个分支二选一：
+#   A. 带「第」或以法名限定（"第234条" / "刑法234条" / "第二百三十四条"）
+#   B. 裸中文数字且 ≥2 字（"二百三十四条"）——口语量词几乎都是单字（三/几/十/百），
+#      2 字以上的裸数字串基本只可能是条号引用，故放行。
+# 落空的代价是可控的：规则判不了就交给 LLM 兜底（router 本就有这条路径）。
+RE_ARTICLE_NO = re.compile(
+    r"(?:(?<![0-9])第|" + _LAW_PREFIX + r")\s*([0-9]{1,3}|[一二三四五六七八九十百零]{1,8})"
+    r"\s*条(?:之[一二三四五六七八九十]+)?"
+    r"|(?<![一二三四五六七八九十百零])([一二三四五六七八九十百零]{2,8})"
+    r"\s*条(?:之[一二三四五六七八九十]+)?"
+)
+
+
+def article_no_raw(text: str) -> Optional[str]:
+    """抽取条号原文（"234" / "二百三十四"）；无匹配返回 None。
+
+    两个分支各有一个捕获组，这里统一取非空的那个，调用方不必关心分支细节。
+    """
+    m = RE_ARTICLE_NO.search(text or "")
+    if not m:
+        return None
+    return next((g for g in m.groups() if g), None)
 # 范围限定：编/章/节
 RE_SCOPE = re.compile(r"(总则|分则|第[一二三四五六七八九十百]+章|第[一二三四五六七八九十百]+节|[\u4e00-\u9fa5]{2,10}罪(?:这一?章|章))")
 # 文书类：动词 + 文种，两者都出现才算，避免"我看了一份意见书"被误判

@@ -16,12 +16,15 @@ L2 · LLM 客户端封装（DeepSeek / OpenAI 兼容接口）
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 import config
+
+logger = logging.getLogger("graph.llm")
 
 
 class LLMError(Exception):
@@ -69,6 +72,45 @@ def get_client():
 
 
 # ==========================================================================
+# 思考模式（reasoning）控制
+# ==========================================================================
+def thinking_enabled(thinking: Optional[bool], tag: str = "") -> bool:
+    """
+    判定本次调用是否启用思考。
+    优先级：显式入参 > 按角色覆盖表 LLM_THINKING_BY_ROLE[tag] > 全局 LLM_THINKING。
+    """
+    if thinking is not None:
+        return bool(thinking)
+    by_role = getattr(config, "LLM_THINKING_BY_ROLE", None) or {}
+    return bool(by_role.get(tag, getattr(config, "LLM_THINKING", True)))
+
+
+def thinking_kwargs(thinking: Optional[bool] = None, tag: str = "") -> Dict[str, Any]:
+    """
+    关闭思考所需的请求参数。
+
+    为什么必须显式关闭：本模型默认开启思考，而 reasoning_tokens 与正文【共用
+    max_tokens 预算】且长度无上界——实测最坏一次吃满 8000 预算导致正文 0 字。
+    已实测：{"thinking": {"type": "disabled"}} 有效；{"enable_thinking": False} 无效。
+    """
+    if thinking_enabled(thinking, tag):
+        return {}
+    return {"extra_body": {"thinking": {"type": "disabled"}}}
+
+
+def _usage_of(resp: Any) -> Dict[str, int]:
+    """提取 usage，并单独记录 reasoning_tokens——思考是否真的关掉，只能靠它验证。"""
+    u = getattr(resp, "usage", None)
+    r = getattr(getattr(u, "completion_tokens_details", None), "reasoning_tokens", 0) or 0
+    return {
+        "prompt_tokens": getattr(u, "prompt_tokens", 0) if u else 0,
+        "completion_tokens": getattr(u, "completion_tokens", 0) if u else 0,
+        "total_tokens": getattr(u, "total_tokens", 0) if u else 0,
+        "reasoning_tokens": r,
+    }
+
+
+# ==========================================================================
 # 核心调用
 # ==========================================================================
 def chat(
@@ -79,6 +121,7 @@ def chat(
     json_mode: bool = False,
     tag: str = "",
     model: str = None,
+    thinking: Optional[bool] = None,
 ) -> Tuple[str, Dict[str, int]]:
     """
     同步文本补全。返回 (文本, usage)。
@@ -99,6 +142,7 @@ def chat(
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
+    kwargs.update(thinking_kwargs(thinking, tag))
 
     last_err = None
     for attempt in range(config.LLM_MAX_RETRIES):
@@ -107,12 +151,15 @@ def chat(
             choice = resp.choices[0]
             msg = choice.message
             text = (getattr(msg, "content", None) or "").strip()
-            u = getattr(resp, "usage", None)
-            usage = {
-                "prompt_tokens": getattr(u, "prompt_tokens", 0) if u else 0,
-                "completion_tokens": getattr(u, "completion_tokens", 0) if u else 0,
-                "total_tokens": getattr(u, "total_tokens", 0) if u else 0,
-            }
+            usage = _usage_of(resp)
+            # 本应关闭思考却仍在思考 → 说明关闭参数失效或模型侧忽略，
+            # 不报错但必须留痕：思考会挤占正文预算，是截断类故障的根源。
+            if usage["reasoning_tokens"] and not thinking_enabled(thinking, tag):
+                logger.warning(
+                    "[%s] 已请求关闭思考，但模型仍消耗 %s reasoning tokens，"
+                    "请检查 thinking 参数是否被上游网关忽略", tag or "llm",
+                    usage["reasoning_tokens"],
+                )
             if not text:
                 # 区分「空内容」的几种真实成因，避免把审核拦截误当成瞬时抽风反复重试：
                 #   · 内容安全策略拦截 —— DeepSeek 对触发审核的内容返回空 content
@@ -160,6 +207,7 @@ def chat_json(
     tag: str = "",
     required_keys: Optional[List[str]] = None,
     model: str = None,
+    thinking: Optional[bool] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, int]]:
     """
     结构化输出接口——Agent 节点的主力。
@@ -174,7 +222,7 @@ def chat_json(
         text, usage = chat(
             system, user + err_hint,
             temperature=temperature, max_tokens=max_tokens,
-            json_mode=True, tag=tag, model=model,
+            json_mode=True, tag=tag, model=model, thinking=thinking,
         )
         data = parse_json(text)
         if data is not None:
@@ -199,6 +247,7 @@ def stream(
     temperature: float = None,
     max_tokens: int = None,
     model: str = None,
+    thinking: Optional[bool] = None,
 ) -> Generator[str, None, None]:
     """真流式生成，逐 token yield。供 L1 接入层做 SSE 推送。"""
     if config.LLM_MOCK:
@@ -215,6 +264,7 @@ def stream(
             temperature=config.LLM_TEMPERATURE if temperature is None else temperature,
             max_tokens=config.LLM_MAX_TOKENS if max_tokens is None else max_tokens,
             stream=True,
+            **thinking_kwargs(thinking),
         )
         for chunk in resp:
             if not chunk.choices:

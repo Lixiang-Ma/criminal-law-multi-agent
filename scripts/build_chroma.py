@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-把 data/processed/criminal_law_chunks.jsonl 的 507 条法条分片写入 data/vector/chroma_db 向量库（替代裸 FAISS 文件）。
+把 data/processed/criminal_law_chunks.jsonl 的 507 条法条分片写入 config.CHROMA_DIR 下的向量库（替代裸 FAISS 文件）。
 
 - 用 config.EMBED_MODEL（bge-base-zh-v1.5）编码，向量已归一化；
 - Chroma 集合采用 cosine 距离空间，便于直接比较相似度；
@@ -12,6 +12,7 @@ import json
 import chromadb
 from sentence_transformers import SentenceTransformer
 
+import config
 from config import EMBED_MODEL, CHUNKS_PATH, CHROMA_DIR, COLLECTION
 
 
@@ -60,6 +61,14 @@ def main():
             metadatas=metadatas[i:i + B],
         )
     print(f"完成：Chroma 集合 {COLLECTION} 已写入 {len(chunks)} 条向量。")
+
+    # 新进程自检：写入过程不报错，加载失败只在下次启动暴露（见 chroma_selfcheck）
+    from chroma_selfcheck import verify_collection
+
+    check = verify_collection(CHROMA_DIR, COLLECTION, ids[0], len(chunks))
+    if not check["ok"]:
+        raise SystemExit(f"自检失败，集合下次启动将无法加载：{check['message']}")
+    print(f"      新进程自检通过：{check['count']} 条可加载，样本 {check['sample_id']} 查回自身。")
 
 
 if __name__ == "__main__":

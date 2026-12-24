@@ -3,7 +3,7 @@
 把 JuDGE 判决书数据集建入判例检索库（知识扩面）。
 
 产出两份资产：
-  1. Chroma 集合 config.CASE_COLLECTION（criminal_cases，存于 data/vector/chroma_db）——向量召回源；
+  1. Chroma 集合 config.CASE_COLLECTION（criminal_cases，存于 config.CHROMA_DIR）——向量召回源；
      入库文档 = Fact（≤1000 字），判决书全文绝不进向量，从源头规避"案例文字过多"。
   2. data/processed/case_index.jsonl ——判例元数据（BM25 语料 + 展示卡片），与向量解耦。
 
@@ -154,6 +154,15 @@ def build(source: str):
     print(f"[5/5] 完成：判例集合已写入 {len(records)} 条向量。")
     print(f"      向量召回：Chroma::{config.CASE_COLLECTION}")
     print(f"      BM25/展示：{idx_path}")
+
+    # 新进程自检：写入过程不报错，加载失败只在下次启动暴露（见 chroma_selfcheck）
+    from chroma_selfcheck import verify_collection
+
+    chroma_dir = config.resolve_path(config.CHROMA_DIR)
+    check = verify_collection(chroma_dir, config.CASE_COLLECTION, ids[-1], len(records))
+    if not check["ok"]:
+        raise SystemExit(f"自检失败，集合下次启动将无法加载：{check['message']}")
+    print(f"      新进程自检通过：{check['count']} 条可加载，末尾样本 {check['sample_id']} 查回自身。")
 
 
 if __name__ == "__main__":
